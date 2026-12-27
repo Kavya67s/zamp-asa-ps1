@@ -19,7 +19,7 @@ vendor record; no matching PO; PO belongs to another vendor; currency differs fr
 negative; duplicate (same file, or same vendor + invoice number ignoring punctuation); line items do not add up;
 overage above the review band (5%).
 
-**Send to a person** if any of: PO was implied; document was scanned; overage is between the tolerance
+**Send to a person** if any of: the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
 (2% and $150) and 5%; amount is above the $25,000 auto-approval limit.
 
 **Auto-approve** otherwise. A person's approval re-checks the PO balance before paying.
@@ -34,8 +34,8 @@ so no model takes part in the decision.
 - Bank account details are not verified.
 
 ## Known limits, and what I would build next
-- The rule-based parser is tuned to tabular invoices. Unfamiliar layouts usually lack fields and are rejected;
-  a Gemini key handles far more layouts. Next: route low-confidence reads to review instead of rejecting.
+- The rule-based parser is tuned to tabular invoices. Layouts it cannot read go to a person; partly read ones may still be rejected;
+  a Gemini key handles far more layouts. Next: per-field confidence.
 - State is a JSON file behind an in-process lock (one server only) and resets on redeploy. Next: Postgres.
 - No login: anyone with the link can approve, change policy or reset. Next: auth and roles.
 - No email intake or ERP sync yet.

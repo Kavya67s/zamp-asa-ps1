@@ -194,6 +194,9 @@ def resolve_run(run_id: str, req: ResolveRequest):
             raise HTTPException(status_code=409, detail=f"Run is already {target['decision']}; only runs awaiting review can be resolved")
 
         if action == "APPROVE":
+            failed = [s for s in target.get("stages", []) if s["stage"] == 4 and s["details"].get("blockers")]
+            if failed or not target.get("total_amount"):
+                raise HTTPException(status_code=409, detail="This invoice could not be fully read, so it cannot be paid from here. Reject it or re-upload a readable copy.")
             amt = target.get("total_amount") or 0.0
             po = next((p for p in state["purchase_orders"] if p["po_number"] == target.get("po_number")), None)
             if not po:

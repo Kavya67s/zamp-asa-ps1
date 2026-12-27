@@ -512,6 +512,20 @@ def process_invoice_stream(
     else:
         checks.append({"rule": "Duplicate Detection", "status": "PASS", "detail": "No prior matching invoice found"})
 
+    # Same vendor, amount and invoice date under a new number: could be a re-billed invoice.
+    lookalike = None
+    if not dup_run and matched_vendor:
+        lookalike = next((
+            p for p in state["runs"]
+            if p.get("decision") != "REJECTED"
+            and p.get("vendor_name") == matched_vendor["name"]
+            and p.get("total_amount") == extracted.get("total_amount")
+            and _norm((p.get("extracted") or {}).get("invoice_date")) == _norm(extracted.get("invoice_date")) != ""
+        ), None)
+    if lookalike:
+        warnings.append(f"Possible duplicate: same vendor, amount and date as {lookalike['invoice_number']} ({lookalike['run_id']})")
+        checks.append({"rule": "Look-alike Invoice", "status": "WARN", "detail": f"Compare with {lookalike['run_id']} before paying"})
+
     # Check 3: Line-Item Math Reconciliation
     items = extracted.get("line_items") or []
     inv_total = extracted.get("total_amount")
@@ -605,7 +619,14 @@ def process_invoice_stream(
     # STAGE 5: Decision & Explainable Audit Output
     # =========================================================================
     t0 = time.perf_counter()
-    if blockers:
+    # No total and no line items means we failed to read it; don't blame the vendor.
+    unreadable = extracted.get("total_amount") is None and not extracted.get("line_items")
+    if unreadable:
+        decision = "NEEDS_REVIEW"
+        action = "Key in or check this invoice by hand. No email has been drafted to the vendor."
+        reasoning = "Routed for review: we could not read an amount or line items from this document's layout."
+        vendor_email_draft = None
+    elif blockers:
         decision = "REJECTED"
         if dup_run and len(blockers) == 1:
             action = "Suppress duplicate payment & notify vendor billing team."
@@ -628,7 +649,7 @@ def process_invoice_stream(
                 + "\n".join(f"- {b}" for b in blockers)
                 + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nZamp Accounts Payable"
             )
-    elif needs_signoff or po_match_type == "implied" or doc_type == "scanned_pdf" or any("requires AP Analyst" in w for w in warnings):
+    elif needs_signoff or lookalike or po_match_type == "implied" or doc_type == "scanned_pdf" or any("requires AP Analyst" in w for w in warnings):
         decision = "NEEDS_REVIEW"
         action = "Route to AP Analyst queue for 1-click confirmation."
         reasoning = "Routed for review: " + "; ".join(warnings) + "."

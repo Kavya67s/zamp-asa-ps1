@@ -136,7 +136,23 @@ def main():
         assert exc.status_code == 409
 
     engine.reset_state()
-    print("ALL 8 SCENARIOS + 7 PAYMENT-CONTROL TESTS PASSED!")
+    run_pipeline("a.pdf", simple("CloudScale Infrastructure Inc.", "INV-700", "PO-2026-0881", "$1,000.00"))
+    again = run_pipeline("b.pdf", simple("CloudScale Infrastructure Inc.", "INV-701", "PO-2026-0881", "$1,000.00"))
+    assert again["decision"] == "NEEDS_REVIEW", "renumbered resend"
+
+    engine.reset_state()
+    blank = pymupdf.open()
+    blank.new_page().insert_text((50, 50), "A layout the parser does not understand at all")
+    odd = run_pipeline("odd.pdf", blank.tobytes())
+    assert odd["decision"] == "NEEDS_REVIEW" and odd["vendor_email_draft"] is None, "unreadable layout"
+    try:
+        api.resolve_run(odd["run_id"], api.ResolveRequest(action="APPROVE"))
+        raise AssertionError("unreadable invoice was payable")
+    except api.HTTPException as exc:
+        assert exc.status_code == 409
+
+    engine.reset_state()
+    print("ALL 8 SCENARIOS + 9 PAYMENT-CONTROL TESTS PASSED!")
 
 
 if __name__ == "__main__":
