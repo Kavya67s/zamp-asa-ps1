@@ -1,0 +1,103 @@
+{
+  "policy": {
+    "auto_approve_max_amount": 25000.0,
+    "po_tolerance_pct": 2.0,
+    "po_tolerance_abs": 150.0,
+    "review_band_pct": 5.0,
+    "math_rounding_tolerance": 0.05,
+    "require_explicit_po_for_auto_approve": true
+  },
+  "approved_vendors": [
+    {
+      "vendor_id": "VND-101",
+      "name": "CloudScale Infrastructure Inc.",
+      "aliases": ["CloudScale", "CloudScale Infrastructure"],
+      "tax_id": "US-EIN-84-2910442",
+      "payment_terms": "Net 30",
+      "status": "approved"
+    },
+    {
+      "vendor_id": "VND-102",
+      "name": "Apex Logistics Partners",
+      "aliases": ["Apex Logistics", "Apex Logistics LLC"],
+      "tax_id": "US-EIN-47-8831209",
+      "payment_terms": "Net 45",
+      "status": "approved"
+    },
+    {
+      "vendor_id": "VND-103",
+      "name": "Meridian Design Studio",
+      "aliases": ["Meridian Design", "Meridian Studio"],
+      "tax_id": "US-EIN-91-5520183",
+      "payment_terms": "Net 30",
+      "status": "approved"
+    },
+    {
+      "vendor_id": "VND-104",
+      "name": "VoltEdge Supplies Ltd.",
+      "aliases": ["VoltEdge", "VoltEdge Supplies"],
+      "tax_id": "US-EIN-33-7194022",
+      "payment_terms": "Net 30",
+      "status": "approved"
+    }
+  ],
+  "purchase_orders": [
+    {
+      "po_number": "PO-2026-0881",
+      "vendor_id": "VND-101",
+      "vendor_name": "CloudScale Infrastructure Inc.",
+      "description": "Q4 Production Kubernetes Cluster & Managed Postgres",
+      "total_amount": 4320.00,
+      "already_invoiced_amount": 0.00,
+      "currency": "USD",
+      "status": "open",
+      "expected_items": ["Kubernetes", "Managed Postgres", "Egress"]
+    },
+    {
+      "po_number": "PO-2026-0912",
+      "vendor_id": "VND-102",
+      "vendor_name": "Apex Logistics Partners",
+      "description": "Regional Cold-Chain Freight & Warehousing (Split Delivery)",
+      "total_amount": 10000.00,
+      "already_invoiced_amount": 6000.00,
+      "currency": "USD",
+      "status": "partially_invoiced",
+      "prior_invoices": ["INV-2026-0980"],
+      "expected_items": ["Freight", "Warehousing", "Surcharge"]
+    },
+    {
+      "po_number": "PO-2026-0904",
+      "vendor_id": "VND-103",
+      "vendor_name": "Meridian Design Studio",
+      "description": "Q4 Brand & UX Retainer (All-Inclusive)",
+      "total_amount": 5500.00,
+      "already_invoiced_amount": 0.00,
+      "currency": "USD",
+      "status": "open",
+      "expected_items": ["Brand", "UX", "Retainer"]
+    },
+    {
+      "po_number": "PO-2026-0930",
+      "vendor_id": "VND-104",
+      "vendor_name": "VoltEdge Supplies Ltd.",
+      "description": "Office Hardware & UPS Backup Units",
+      "total_amount": 2100.00,
+      "already_invoiced_amount": 0.00,
+      "currency": "USD",
+      "status": "open",
+      "expected_items": ["UPS", "Surge Protector", "Cables"]
+    }
+  ],
+  "processed_invoices_seed": [
+    {
+      "run_id": "RUN-SEED-001",
+      "vendor_id": "VND-102",
+      "invoice_number": "INV-2026-0980",
+      "po_number": "PO-2026-0912",
+      "total_amount": 6000.00,
+      "file_hash": "seed-hash-0980",
+      "decision": "AUTO_APPROVED",
+      "processed_at": "2026-12-10T14:22:00Z"
+    }
+  ]
+}

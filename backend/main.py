@@ -1,0 +1,196 @@
+import base64
+import json
+import os
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from engine import load_state, process_invoice_stream, reset_state, save_state
+
+app = FastAPI(title="Zamp AP Invoice Control Plane", version="1.0.0")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "sample_invoices")
+
+SAMPLE_METADATA = [
+    {
+        "filename": "INV-2026-1042.pdf",
+        "label": "Happy Path · Clean Native PDF",
+        "tag": "HAPPY PATH",
+        "expected": "AUTO_APPROVED",
+        "description": "CloudScale Infrastructure Inc. · Explicit PO-2026-0881 · Separated 8% tax · Exact $4,320.00 match.",
+    },
+    {
+        "filename": "INV-2026-1099.pdf",
+        "label": "Edge Case 1 · Split PO + Fuel Surcharge",
+        "tag": "EDGE CASE 1",
+        "expected": "AUTO_APPROVED",
+        "description": "Apex Logistics · Installment 2 of PO-2026-0912 ($6k prior paid) · $4,075 vs $4,000 remaining (+1.88% tolerance).",
+    },
+    {
+        "filename": "INV-SCAN-774.pdf",
+        "label": "Edge Case 2 · Scanned PDF + Implied PO",
+        "tag": "EDGE CASE 2",
+        "expected": "NEEDS_REVIEW",
+        "description": "Meridian Design · Image-only PDF (0 text layer) · No PO # written · Embedded tax · Implied match to PO-2026-0904.",
+    },
+    {
+        "filename": "INV-2026-1042-RESEND.pdf",
+        "label": "Edge Case 3 · Semantic Duplicate Invoice",
+        "tag": "EDGE CASE 3",
+        "expected": "REJECTED",
+        "description": "CloudScale · Re-sent INV-2026-1042 with different filename/hash · Run Happy Path first, then run this!",
+    },
+    {
+        "filename": "INV-MESSY-003.pdf",
+        "label": "Edge Case 4 · Missing Fields & Math Mismatch",
+        "tag": "EDGE CASE 4",
+        "expected": "REJECTED",
+        "description": "VoltEdge Supplies · Missing Invoice # & Date · Line items sum to $2,100 vs stated total $2,450.",
+    },
+]
+
+
+class ProcessSampleRequest(BaseModel):
+    filename: str
+    gemini_api_key: str = ""
+
+
+class ProcessUploadRequest(BaseModel):
+    filename: str
+    content_base64: str
+    gemini_api_key: str = ""
+
+
+class ResolveRequest(BaseModel):
+    action: str  # "APPROVE" | "REJECT"
+    note: str = ""
+
+
+class PolicyUpdateRequest(BaseModel):
+    po_tolerance_pct: float
+    po_tolerance_abs: float
+    review_band_pct: float
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/api/samples")
+def list_samples():
+    return {"samples": SAMPLE_METADATA}
+
+
+@app.get("/api/samples/{filename}/pdf")
+def get_sample_pdf(filename: str):
+    safe_name = os.path.basename(filename)
+    path = os.path.join(SAMPLES_DIR, safe_name)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Sample PDF not found")
+    return FileResponse(path, media_type="application/pdf", filename=safe_name, content_disposition_type="inline")
+
+
+@app.get("/api/procurement")
+def get_procurement():
+    state = load_state()
+    return {
+        "policy": state["policy"],
+        "approved_vendors": state["approved_vendors"],
+        "purchase_orders": state["purchase_orders"],
+    }
+
+
+@app.post("/api/procurement/reset")
+def reset_procurement():
+    state = reset_state()
+    return {"status": "reset", "runs_count": len(state["runs"])}
+
+
+@app.post("/api/policy")
+def update_policy(req: PolicyUpdateRequest):
+    state = load_state()
+    state["policy"]["po_tolerance_pct"] = max(0.0, min(50.0, req.po_tolerance_pct))
+    state["policy"]["po_tolerance_abs"] = max(0.0, req.po_tolerance_abs)
+    state["policy"]["review_band_pct"] = max(state["policy"]["po_tolerance_pct"], min(50.0, req.review_band_pct))
+    save_state(state)
+    return {"policy": state["policy"]}
+
+
+@app.get("/api/runs")
+def get_runs():
+    state = load_state()
+    return {"runs": state["runs"]}
+
+
+@app.post("/api/process/sample/stream")
+def process_sample_stream(req: ProcessSampleRequest):
+    safe_name = os.path.basename(req.filename)
+    path = os.path.join(SAMPLES_DIR, safe_name)
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Sample PDF not found")
+    with open(path, "rb") as f:
+        pdf_bytes = f.read()
+
+    api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
+
+    def event_generator():
+        for evt in process_invoice_stream(safe_name, pdf_bytes, api_key):
+            yield f"data: {json.dumps(evt)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/api/process/upload/stream")
+def process_upload_stream(req: ProcessUploadRequest):
+    try:
+        raw_b64 = req.content_base64.split(",")[-1]
+        pdf_bytes = base64.b64decode(raw_b64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid base64 PDF: {exc}")
+
+    api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
+
+    def event_generator():
+        for evt in process_invoice_stream(req.filename, pdf_bytes, api_key):
+            yield f"data: {json.dumps(evt)}\n\n"
+
+    return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.post("/api/runs/{run_id}/resolve")
+def resolve_run(run_id: str, req: ResolveRequest):
+    state = load_state()
+    target = next((r for r in state["runs"] if r["run_id"] == run_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    if req.action.upper() == "APPROVE":
+        target["decision"] = "APPROVED"
+        target["human_resolution"] = {"action": "APPROVED_BY_ANALYST", "note": req.note or "Confirmed by AP Analyst"}
+        po_num = target.get("po_number")
+        amt = target.get("total_amount") or 0.0
+        for po in state["purchase_orders"]:
+            if po["po_number"] == po_num:
+                po["already_invoiced_amount"] = round(po["already_invoiced_amount"] + amt, 2)
+                po["status"] = "closed" if po["already_invoiced_amount"] >= po["total_amount"] else "partially_invoiced"
+    else:
+        target["decision"] = "REJECTED"
+        target["human_resolution"] = {"action": "REJECTED_BY_ANALYST", "note": req.note or "Rejected by AP Analyst"}
+
+    save_state(state)
+    return {"run": target}
+
+
+frontend_dist = os.path.join(os.path.dirname(__file__), "..", "frontend", "dist")
+if os.path.isdir(frontend_dist):
+    app.mount("/", StaticFiles(directory=frontend_dist, html=True), name="static")

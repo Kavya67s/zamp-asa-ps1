@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+node_modules/
+frontend/dist/
+backend/data/runtime_state.json
+.env
+.DS_Store

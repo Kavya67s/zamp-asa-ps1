@@ -1,0 +1,108 @@
+import os
+import sys
+import pymupdf
+
+sys.path.insert(0, os.path.dirname(__file__))
+import engine  # noqa: E402
+
+SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "sample_invoices")
+
+
+def make_pdf_bytes(vendor_lines, meta_lines, items, totals_lines):
+    doc = pymupdf.open()
+    page = doc.new_page(width=612, height=792)
+    page.insert_text((42, 48), "INVOICE", fontsize=18, fontname="helv")
+    page.insert_text((42, 68), "BILL TO: Zamp Operations Corp", fontsize=10, fontname="helv")
+    y = 110
+    for ln in vendor_lines:
+        page.insert_text((42, y), ln, fontsize=10, fontname="helv")
+        y += 15
+    y = 110
+    for ln in meta_lines:
+        page.insert_text((350, y), ln, fontsize=10, fontname="helv")
+        y += 15
+    page.insert_text((50, 230), "DESCRIPTION", fontsize=9, fontname="helv")
+    page.insert_text((320, 230), "QTY", fontsize=9, fontname="helv")
+    page.insert_text((390, 230), "UNIT PRICE", fontsize=9, fontname="helv")
+    page.insert_text((495, 230), "AMOUNT", fontsize=9, fontname="helv")
+    y = 260
+    for desc, qty, unit, amt in items:
+        page.insert_text((50, y), desc, fontsize=10, fontname="helv")
+        page.insert_text((325, y), qty, fontsize=10, fontname="helv")
+        page.insert_text((390, y), unit, fontsize=10, fontname="helv")
+        page.insert_text((495, y), amt, fontsize=10, fontname="helv")
+        y += 22
+    y += 18
+    for ln in totals_lines:
+        page.insert_text((370, y), ln, fontsize=10, fontname="helv")
+        y += 16
+    data = doc.tobytes()
+    doc.close()
+    return data
+
+
+def run_pipeline(filename, pdf_bytes):
+    events = list(engine.process_invoice_stream(filename, pdf_bytes))
+    assert events[-1]["event"] == "complete", f"Stream did not complete for {filename}"
+    return events[-1]["data"]
+
+
+def main():
+    engine.reset_state()
+
+    # 1. Happy Path
+    with open(os.path.join(SAMPLES_DIR, "INV-2026-1042.pdf"), "rb") as f:
+        r1 = run_pipeline("INV-2026-1042.pdf", f.read())
+    assert r1["decision"] == "AUTO_APPROVED", f"Expected AUTO_APPROVED, got {r1['decision']}"
+
+    # 2. Split PO + Minor Fuel Surcharge (within 2% / $150)
+    with open(os.path.join(SAMPLES_DIR, "INV-2026-1099.pdf"), "rb") as f:
+        r2 = run_pipeline("INV-2026-1099.pdf", f.read())
+    assert r2["decision"] == "AUTO_APPROVED", f"Expected AUTO_APPROVED, got {r2['decision']}"
+
+    # 3. Scanned Image PDF + Implied PO + Embedded Tax
+    with open(os.path.join(SAMPLES_DIR, "INV-SCAN-774.pdf"), "rb") as f:
+        r3 = run_pipeline("INV-SCAN-774.pdf", f.read())
+    assert r3["decision"] == "NEEDS_REVIEW", f"Expected NEEDS_REVIEW, got {r3['decision']}"
+
+    # 4. Semantic Duplicate Invoice (different filename/hash, same vendor+invoice#)
+    with open(os.path.join(SAMPLES_DIR, "INV-2026-1042-RESEND.pdf"), "rb") as f:
+        r4 = run_pipeline("INV-2026-1042-RESEND.pdf", f.read())
+    assert r4["decision"] == "REJECTED", f"Expected REJECTED, got {r4['decision']}"
+    assert "Duplicate" in r4["summary"], f"Expected duplicate reason, got {r4['summary']}"
+
+    # 5. Missing Critical Fields + Math Mismatch
+    with open(os.path.join(SAMPLES_DIR, "INV-MESSY-003.pdf"), "rb") as f:
+        r5 = run_pipeline("INV-MESSY-003.pdf", f.read())
+    assert r5["decision"] == "REJECTED", f"Expected REJECTED, got {r5['decision']}"
+
+    # 6. Unseen Valid Upload (VoltEdge PO-2026-0930 for $2,100.00)
+    unseen_valid = make_pdf_bytes(
+        ["VoltEdge Supplies Ltd.", "Tax ID: US-EIN-33-7194022"],
+        ["Invoice #: INV-UNSEEN-901", "Invoice Date: 2026-12-27", "PO Reference: PO-2026-0930"],
+        [("APC Smart-UPS 1500VA Units", "3", "$500.00", "$1,500.00"), ("Rack Surge Protectors", "6", "$100.00", "$600.00")],
+        ["Subtotal: $2,100.00", "Tax (0.0%): $0.00", "Total Due: $2,100.00"],
+    )
+    r6 = run_pipeline("unseen-valid.pdf", unseen_valid)
+    assert r6["decision"] == "AUTO_APPROVED", f"Expected AUTO_APPROVED, got {r6['decision']}"
+
+    # 7. Unapproved Vendor
+    unapproved = make_pdf_bytes(
+        ["Rogue Shell Consulting LLC", "Tax ID: US-EIN-00-0000000"],
+        ["Invoice #: INV-ROGUE-1", "Invoice Date: 2026-12-27", "PO Reference: PO-2026-0881"],
+        [("Advisory Retainer", "1", "$1,000.00", "$1,000.00")],
+        ["Subtotal: $1,000.00", "Tax (0.0%): $0.00", "Total Due: $1,000.00"],
+    )
+    r7 = run_pipeline("rogue-vendor.pdf", unapproved)
+    assert r7["decision"] == "REJECTED", f"Expected REJECTED, got {r7['decision']}"
+
+    # 8. Corrupted PDF
+    r8 = run_pipeline("corrupted.pdf", b"not-a-pdf-stream")
+    assert r8["decision"] == "REJECTED", f"Expected REJECTED, got {r8['decision']}"
+
+    engine.reset_state()
+    print("ALL 8 EXTENDED TEST SCENARIOS PASSED!")
+
+
+if __name__ == "__main__":
+    main()
