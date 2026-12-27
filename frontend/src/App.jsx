@@ -423,6 +423,7 @@ export default function App() {
   };
 
   const handleReset = async () => {
+    if (runs.some((r) => !r.run_id.startsWith('RUN-SEED')) && !window.confirm('Clear all runs and PO balances?')) return;
     await fetch('/api/procurement/reset', { method: 'POST' });
     setCurrentRun(null);
     setLiveStages([]);
@@ -876,7 +877,7 @@ export default function App() {
                           </div>
 
                           {/* Review needs its own row; otherwise the two links stay together top right. */}
-                          <div className={`flex flex-wrap items-center gap-2 ${currentRun.decision === 'NEEDS_REVIEW' ? 'basis-full pl-9' : 'shrink-0'}`}>
+                          <div className={`flex flex-wrap items-center gap-2 ${currentRun.decision === 'NEEDS_REVIEW' ? 'basis-full pl-9' : 'basis-full pl-9 sm:basis-auto sm:pl-0 sm:shrink-0'}`}>
                             {currentRun.decision === 'NEEDS_REVIEW' && (
                             <div className="flex flex-wrap items-center gap-2">
                               <input

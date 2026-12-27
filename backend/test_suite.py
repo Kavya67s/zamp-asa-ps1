@@ -225,13 +225,18 @@ def main():
 
     real_model = engine.call_gemini_extract
     fake = dict(vendor_name="VoltEdge Supplies Ltd.", invoice_number="A-1", invoice_date="2026-12-27",
-                po_reference="PO-2026-0930", line_items=[], tax_amount=0, currency="$")
+                po_reference="PO-2026-0930", tax_amount=0, currency="$")
+    ups = {"description": "UPS", "qty": 1, "unit_price": 2000, "amount": 2000}
     try:
         for amount, expected in ((900, "NEEDS_REVIEW"), (2000, "AUTO_APPROVED")):
             engine.reset_state()
-            engine.call_gemini_extract = lambda *a, _v=amount, **k: {**fake, "subtotal": _v, "total_amount": _v}
+            engine.call_gemini_extract = lambda *a, _v=amount, **k: {**fake, "line_items": [ups], "subtotal": _v, "total_amount": _v}
             got = list(engine.process_invoice_stream("ai.pdf", one(), "fake-key"))[-1]["data"]["decision"]
             assert got == expected, f"AI total {amount}: {got}"
+        # The AI returning no line items means the goods were never checked.
+        engine.reset_state()
+        engine.call_gemini_extract = lambda *a, **k: {**fake, "line_items": [], "subtotal": 2000, "total_amount": 2000}
+        assert list(engine.process_invoice_stream("ai.pdf", one(), "fake-key"))[-1]["data"]["decision"] == "NEEDS_REVIEW"
     finally:
         engine.call_gemini_extract = real_model
 
@@ -325,6 +330,52 @@ def main():
     less = run_pipeline("t.pdf", cloud(tail("Tax: $320.00", "Discount: -$200.00", total="$4,120.00")))
     math = next(c for c in less["stages"][3]["details"]["checks"] if "Math" in c["rule"])
     assert "-$200.00" in math["detail"], math["detail"]
+
+    def custom(rows, header="Description"):
+        pdf = pymupdf.open()
+        page = pdf.new_page()
+        for i, line in enumerate(cs + cs_meta):
+            page.insert_text((40, 50 + 15 * i), line)
+        for x, word in zip((40, 300, 380, 470), (header, "Qty", "Rate", "Amount")):
+            page.insert_text((x, 160), word)
+        y = 180
+        for row in rows:
+            for x, cell_text in zip((40, 300, 380, 470), row):
+                page.insert_text((x, y), cell_text)
+            y += 18
+        return pdf.tobytes()
+
+    line = ("Kubernetes cluster", "1", "$4,000.00", "$4,000.00")
+    short = ("Kubernetes cluster", "1", "$1,000.00", "$1,000.00")
+    foot = [("Subtotal: $4,000.00",), ("Tax: $320.00",), ("Total Due: $4,320.00",)]
+    for label, pdf, expected in (
+        ("'Item' header, lines short of total", custom([short, *foot], "Item"), "REJECTED"),
+        ("'Service' header", custom([line, *foot], "Service"), "AUTO_APPROVED"),
+        ("unknown header", custom([short, *foot], "Widgets"), "NEEDS_REVIEW"),
+        ("unknown fee row", custom([line, foot[0], foot[1], ("Environmental fee: $40.00",), ("Total Due: $4,360.00",)]), "NEEDS_REVIEW"),
+        ("buyer tax id block", cloud(std_tail, vendor=["Bill To: Zamp Ops", "EIN: 12-3456789", *cs]), "NEEDS_REVIEW|AUTO_APPROVED"),
+        ("PAID stamp", cloud(std_tail, meta=cs_meta + ["PAID"]), "NEEDS_REVIEW"),
+        ("receipt", cloud(std_tail, meta=cs_meta + ["RECEIPT"]), "NEEDS_REVIEW"),
+        ("draft after title", cloud(std_tail, meta=cs_meta + ["INVOICE - DRAFT"]), "NEEDS_REVIEW"),
+        ("peso total", cloud(tail("Tax: $320.00", total="$4,320.00 MXN")), "NEEDS_REVIEW"),
+        ("currency in words", cloud(std_tail + ["All amounts in Canadian dollars"]), "NEEDS_REVIEW"),
+        ("quotation reference", cloud(std_tail, meta=cs_meta + ["Quotation ref: Q-552"]), "AUTO_APPROVED"),
+        ("statement of work", cloud(std_tail, meta=cs_meta + ["Statement of Work: SOW-12"]), "AUTO_APPROVED"),
+    ):
+        engine.reset_state()
+        got = run_pipeline("t.pdf", pdf)
+        assert got["decision"] in expected.split("|"), f"{label}: {got['decision']} - {got['summary']}"
+
+    for number in ("INV-01042", "1042", "INV-1O42", "INV-1042-A", "INV-1042-R1"):
+        engine.reset_state()
+        run_pipeline("a.pdf", cloud(["Total Due: $1,000.00"], [short], meta=["Invoice #: INV-1042", cs_meta[1], cs_meta[2]]))
+        copy = run_pipeline("b.pdf", cloud(["Total Due: $1,000.00"], [short], meta=[f"Invoice #: {number}", "Invoice Date: 2026-12-19", cs_meta[2]]))
+        assert copy["decision"] != "AUTO_APPROVED", f"renumbered copy {number}"
+
+    engine.reset_state()
+    held = run_pipeline("a.pdf", cloud(std_tail, meta=cs_meta + ["CANCELLED"]))
+    api.resolve_run(held["run_id"], api.ResolveRequest(action="REJECT", note="Looks fraudulent"))
+    assert run_pipeline("b.pdf", cloud(std_tail))["decision"] == "NEEDS_REVIEW", "clean copy of a refused invoice"
 
     columns = pymupdf.open()
     page = columns.new_page()

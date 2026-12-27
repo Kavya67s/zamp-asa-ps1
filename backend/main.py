@@ -205,7 +205,10 @@ def process_upload_stream(req: ProcessUploadRequest):
 
     api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
 
-    return StreamingResponse(sse(req.filename, pdf_bytes, api_key), media_type="text/event-stream")
+    # The name is shown and stored, so keep it short, printable and without folders.
+    name = req.filename.encode("utf-8", "replace").decode("utf-8").replace("\\", "/").split("/")[-1]
+    name = "".join(c for c in name if c.isprintable())[:120] or "upload.pdf"
+    return StreamingResponse(sse(name, pdf_bytes, api_key), media_type="text/event-stream")
 
 
 @app.get("/api/runs/{run_id}/pdf")

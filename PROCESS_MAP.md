@@ -28,7 +28,8 @@ understood; overage above the review band (5%).
   a deposit or payment already made; holds more than one invoice; dated over a year ago or in the future.
 - *It does not quite fit:* another currency or a second PO is mentioned; the goods do not look like the PO; the
   vendor matched by tax ID but not by name; the cited PO does not exist; PO was implied; document is a scan;
-  quantity x price differs from the line amount; same vendor, amount and date as an earlier invoice.
+  quantity x price differs from the line amount; same vendor and amount as an earlier invoice with a matching number or date;
+  no line items could be read; a person previously rejected the same invoice.
 - *Policy:* overage between the tolerance (2% and $150) and 5%; amount above the $25,000 auto-approval limit.
 
 Approving a doubtful document needs a written reason, kept in the audit trail. A scan or an implied PO is a
