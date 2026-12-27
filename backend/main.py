@@ -263,6 +263,13 @@ def resolve_run(run_id: str, req: ResolveRequest):
         if target.get("stages"):
             target["stages"][-1]["summary"] = f"Final Decision: {target['decision']} by AP Analyst"
             target["stages"][-1]["status"] = "passed" if target["decision"] == "APPROVED" else "failed"
+            target["stages"][-1].setdefault("details", {}).update({
+                "decision": target["decision"],
+                "recommended_action": "Queue for ERP payment & update PO invoiced balance."
+                if target["decision"] == "APPROVED" else "Do not pay. Rejected by the analyst.",
+                "reasoning": target["summary"] if target["summary"].startswith(target["human_resolution"]["note"].rstrip(" ."))
+                else f"{target['human_resolution']['note'].rstrip(' .')}. Originally: {target['summary']}",
+            })
         target["summary"] = f"{target['human_resolution']['note'].rstrip(' .')}. Originally: {target['summary']}"
         save_state(state)
     return {"run": target}

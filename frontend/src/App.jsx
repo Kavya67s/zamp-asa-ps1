@@ -847,7 +847,7 @@ export default function App() {
                     return (
                       <div className={`rounded-xl border p-5 shadow-sm ${style.bg}`}>
                         <div className="flex flex-wrap items-start justify-between gap-4 mb-4">
-                          <div className="flex items-start gap-3">
+                          <div className="flex items-start gap-3 flex-1 min-w-0">
                             <Icon className={`w-6 h-6 mt-0.5 shrink-0 ${style.text}`} />
                             <div>
                               <div className="flex items-center gap-2 mb-1">
@@ -863,7 +863,9 @@ export default function App() {
                               <p className={`text-sm font-medium ${style.text}`}>
                                 {reasonsFor(currentRun).length > 1
                                   ? currentRun.decision === 'REJECTED' ? 'Not paid. Problems found:' : 'Waiting for a person. Please check:'
-                                  : currentRun.summary}
+                                  : currentRun.human_resolution
+                                    ? currentRun.summary.slice(Math.max(0, currentRun.summary.indexOf('Originally:')))
+                                    : currentRun.summary}
                               </p>
                               {reasonsFor(currentRun).length > 1 && (
                                 <ul className="mt-1.5 list-disc pl-4 space-y-0.5 text-xs">
@@ -873,7 +875,9 @@ export default function App() {
                             </div>
                           </div>
 
-                          {currentRun.decision === 'NEEDS_REVIEW' && (
+                          {/* Review needs its own row; otherwise the two links stay together top right. */}
+                          <div className={`flex flex-wrap items-center gap-2 ${currentRun.decision === 'NEEDS_REVIEW' ? 'basis-full pl-9' : 'shrink-0'}`}>
+                            {currentRun.decision === 'NEEDS_REVIEW' && (
                             <div className="flex flex-wrap items-center gap-2">
                               <input
                                 value={reviewNote}
@@ -900,7 +904,7 @@ export default function App() {
                               </button>
                             </div>
                           )}
-                          {!currentRun.run_id.startsWith('RUN-SEED') && (
+                            {!currentRun.run_id.startsWith('RUN-SEED') && (
                             <a
                               href={`/api/runs/${currentRun.run_id}/pdf`}
                               target="_blank"
@@ -919,6 +923,7 @@ export default function App() {
                             <Download className="w-3.5 h-3.5" />
                             Audit JSON
                           </button>
+                          </div>
                         </div>
 
                         {/* Extracted Summary Grid */}
