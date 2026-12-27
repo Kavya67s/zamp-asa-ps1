@@ -3,6 +3,7 @@ import json
 import os
 import re
 import time
+import threading
 import uuid
 from datetime import datetime, timezone
 from typing import Generator
@@ -14,6 +15,8 @@ from ocr_helper import call_gemini_extract, run_local_ocr
 BASE_DIR = os.path.dirname(__file__)
 DB_PATH = os.path.join(BASE_DIR, "data", "procurement_db.json")
 STATE_PATH = os.path.join(BASE_DIR, "data", "runtime_state.json")
+# Serialises every read-modify-write of the ledger so two runs cannot spend the same PO balance.
+STATE_LOCK = threading.RLock()
 
 
 def load_seed_db() -> dict:
@@ -77,6 +80,46 @@ def _parse_money(val: str) -> float | None:
         return None
 
 
+def _norm(val) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(val or "").lower())
+
+
+def _to_number(val) -> float | None:
+    if isinstance(val, (int, float)):
+        return round(float(val), 2)
+    return _parse_money(val) if isinstance(val, str) else None
+
+
+def sanitize_extraction(ex: dict) -> dict:
+    """LLM output is untrusted: force numbers to be numbers and text to be text."""
+    out = dict(ex)
+    for k in ("subtotal", "tax_amount", "total_amount"):
+        out[k] = _to_number(out.get(k))
+    for k in ("vendor_name", "vendor_tax_id", "invoice_number", "invoice_date", "due_date", "po_reference", "currency"):
+        out[k] = str(out[k]).strip() if out.get(k) else None
+    items = out.get("line_items") if isinstance(out.get("line_items"), list) else []
+    out["line_items"] = [
+        {
+            "description": str(li.get("description") or ""),
+            "qty": li.get("qty"),
+            "unit_price": _to_number(li.get("unit_price")),
+            "amount": _to_number(li.get("amount")),
+        }
+        for li in items
+        if isinstance(li, dict)
+    ]
+    return out
+
+
+def match_vendor(vendors: list, name, tax_id) -> tuple[dict | None, bool]:
+    """Exact match on normalised legal name/alias, or on tax ID. Returns (vendor, tax_id_conflict)."""
+    n, t = _norm(name), _norm(tax_id)
+    by_tax = next((v for v in vendors if t and t == _norm(v["tax_id"])), None)
+    by_name = next((v for v in vendors if n and n in [_norm(x) for x in [v["name"], *v.get("aliases", [])]]), None)
+    conflict = bool(t and by_name and _norm(by_name["tax_id"]) != t)
+    return by_name or by_tax, conflict
+
+
 def deterministic_extract(raw_text: str) -> dict:
     """
     Layout-aware deterministic parser for structured invoice text (native PDF or OCR output).
@@ -87,7 +130,7 @@ def deterministic_extract(raw_text: str) -> dict:
     # Vendor name: typically first non-header line after BILL TO
     vendor_name = None
     for i, ln in enumerate(lines):
-        if ln.upper().startswith("BILL TO:"):
+        if ln.upper().startswith("BILL TO:") and ln[8:].strip():
             if i + 1 < len(lines):
                 vendor_name = lines[i + 1]
             break
@@ -101,7 +144,7 @@ def deterministic_extract(raw_text: str) -> dict:
     inv_num_match = re.search(r"Invoice\s*(?:#\s*:|No\.?\s*:?|Number\s*:?)\s*([^\n\r]+)", raw_text, re.IGNORECASE)
     if not inv_num_match:
         inv_num_match = re.search(r"\bInvoice\s+(?!Date\b)([A-Z0-9\-]{4,})\b", raw_text, re.IGNORECASE)
-    inv_date_match = re.search(r"Invoice Date:\s*([^\n\r]+)", raw_text, re.IGNORECASE)
+    inv_date_match = re.search(r"(?:Invoice Date|^Date)\s*:\s*([^\n\r]+)", raw_text, re.IGNORECASE | re.MULTILINE)
     due_date_match = re.search(r"Due Date:\s*([^\n\r]+)", raw_text, re.IGNORECASE)
     po_match = re.search(r"(?:PO Reference|PO\s*#):\s*(PO-\d{4}-\d+)", raw_text, re.IGNORECASE)
     if not po_match:
@@ -155,7 +198,10 @@ def deterministic_extract(raw_text: str) -> dict:
             idx += 1
 
     subtotal_m = re.search(r"Subtotal:\s*(\$?[\d,]+\.\d{2})", raw_text, re.IGNORECASE)
-    total_m = re.search(r"Total Due:\s*(\$?[\d,]+\.\d{2})", raw_text, re.IGNORECASE)
+    total_m = re.search(r"(?:Total Due|Amount Due|Grand Total|^Total)\s*:?\s*(-?\s*[$€£]?\s*-?[\d,]+\.\d{2})", raw_text, re.IGNORECASE | re.MULTILINE)
+
+    currency_m = re.search(r"Currency:\s*([A-Z]{3})\b", raw_text, re.IGNORECASE)
+    currency = currency_m.group(1).upper() if currency_m else ("EUR" if "€" in raw_text else "GBP" if "£" in raw_text else "USD")
 
     tax_mode = "none"
     tax_amount = 0.0
@@ -175,7 +221,7 @@ def deterministic_extract(raw_text: str) -> dict:
         "invoice_date": clean_field(inv_date_match),
         "due_date": clean_field(due_date_match),
         "po_reference": clean_field(po_match),
-        "currency": "USD",
+        "currency": currency,
         "line_items": line_items,
         "subtotal": _parse_money(subtotal_m.group(1)) if subtotal_m else None,
         "tax_amount": tax_amount,
@@ -280,7 +326,6 @@ def process_invoice_stream(
         png_bytes = pix.tobytes("png")
 
     doc.close()
-    time.sleep(0.25)  # Subtle pacing for live demo visibility
     d1 = int((time.perf_counter() - t0) * 1000)
 
     yield emit_stage(
@@ -310,7 +355,7 @@ def process_invoice_stream(
     if gemini_api_key:
         llm_res = call_gemini_extract(raw_text, png_bytes, gemini_api_key)
         if llm_res:
-            extracted = llm_res
+            extracted = sanitize_extraction(llm_res)
             extraction_method = "Gemini 2.5 Flash (Structured JSON)"
 
     if not extracted:
@@ -320,10 +365,9 @@ def process_invoice_stream(
 
     missing_critical = []
     for req_field in ("invoice_number", "invoice_date", "total_amount", "vendor_name"):
-        if not extracted.get(req_field):
+        if extracted.get(req_field) in (None, ""):
             missing_critical.append(req_field)
 
-    time.sleep(0.3)
     d2 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         2,
@@ -334,12 +378,12 @@ def process_invoice_stream(
             "extraction_method": extraction_method,
             "extracted": extracted,
             "missing_critical_fields": missing_critical,
-            "confidence": 0.84 if doc_type == "scanned_pdf" else (0.60 if missing_critical else 0.98),
+            "mandatory_fields_found": f"{4 - len(missing_critical)} of 4",
         },
         (
             f"Missing critical fields: {', '.join(missing_critical)}"
             if missing_critical
-            else f"Extracted {len(extracted.get('line_items', []))} line item(s), Total ${extracted.get('total_amount', 0):,.2f} via {extraction_method}"
+            else f"Extracted {len(extracted.get('line_items', []))} line item(s), Total ${extracted.get('total_amount') or 0:,.2f} via {extraction_method}"
         ),
     )
 
@@ -347,15 +391,9 @@ def process_invoice_stream(
     # STAGE 3: Vendor Verification & PO Matching
     # =========================================================================
     t0 = time.perf_counter()
-    v_name = (extracted.get("vendor_name") or "").lower()
-    v_tax = (extracted.get("vendor_tax_id") or "").lower()
-
-    matched_vendor = None
-    for v in state["approved_vendors"]:
-        names_to_check = [v["name"].lower()] + [a.lower() for a in v.get("aliases", [])]
-        if any(n in v_name or v_name in n for n in names_to_check if v_name) or (v_tax and v_tax == v["tax_id"].lower()):
-            matched_vendor = v
-            break
+    matched_vendor, tax_conflict = match_vendor(
+        state["approved_vendors"], extracted.get("vendor_name"), extracted.get("vendor_tax_id")
+    )
 
     matched_po = None
     po_match_type = "none"
@@ -380,16 +418,19 @@ def process_invoice_stream(
                 matched_po = po
                 po_match_type = "implied"
 
+    po_vendor_mismatch = bool(
+        matched_po and matched_vendor and matched_po["vendor_id"] != matched_vendor["vendor_id"]
+    )
+
     remaining_po_balance = None
     if matched_po:
         remaining_po_balance = round(matched_po["total_amount"] - matched_po["already_invoiced_amount"], 2)
 
-    time.sleep(0.25)
     d3 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         3,
         "Vendor & PO Matching",
-        "failed" if (not matched_vendor or not matched_po) else ("warning" if po_match_type == "implied" else "passed"),
+        "failed" if (not matched_vendor or not matched_po or po_vendor_mismatch) else ("warning" if po_match_type == "implied" else "passed"),
         d3,
         {
             "vendor_verified": bool(matched_vendor),
@@ -400,8 +441,12 @@ def process_invoice_stream(
         },
         (
             f"Vendor '{matched_vendor['name']}' verified · {po_match_type.upper()} match to {matched_po['po_number']} (Remaining balance: ${remaining_po_balance:,.2f})"
-            if matched_vendor and matched_po
-            else "Failed to match approved vendor or open purchase order"
+            if matched_vendor and matched_po and not po_vendor_mismatch
+            else "Vendor is not on the approved list"
+            if not matched_vendor
+            else f"{matched_po['po_number']} belongs to a different vendor"
+            if po_vendor_mismatch
+            else f"Vendor '{matched_vendor['name']}' verified, but no open purchase order matches"
         ),
     )
 
@@ -420,6 +465,34 @@ def process_invoice_stream(
     else:
         checks.append({"rule": "Mandatory Fields", "status": "PASS", "detail": "Invoice #, Date, Vendor, and Total present"})
 
+    # Check: Approved vendor + PO ownership. Nothing is payable without both.
+    if not matched_vendor:
+        blockers.append(f"Vendor '{extracted.get('vendor_name') or 'unknown'}' is not on the approved vendor list")
+        checks.append({"rule": "Approved Vendor", "status": "FAIL", "detail": "No approved vendor matches this name or tax ID"})
+    elif tax_conflict:
+        blockers.append("Tax ID on the invoice does not match the approved vendor record (possible impersonation)")
+        checks.append({"rule": "Approved Vendor", "status": "FAIL", "detail": "Name is approved but the tax ID is different"})
+    else:
+        checks.append({"rule": "Approved Vendor", "status": "PASS", "detail": f"{matched_vendor['name']} is approved"})
+
+    if not matched_po:
+        blockers.append("No open purchase order could be matched to this invoice")
+        checks.append({"rule": "Purchase Order", "status": "FAIL", "detail": "No matching PO"})
+    elif po_vendor_mismatch:
+        blockers.append(f"{matched_po['po_number']} was issued to {matched_po['vendor_name']}, not to this vendor")
+        checks.append({"rule": "Purchase Order", "status": "FAIL", "detail": "PO belongs to a different vendor"})
+    else:
+        checks.append({"rule": "Purchase Order", "status": "PASS", "detail": f"{matched_po['po_number']} belongs to this vendor"})
+
+    total_val = extracted.get("total_amount")
+    currency = (extracted.get("currency") or "USD").upper()
+    if matched_po and currency != matched_po.get("currency", "USD"):
+        blockers.append(f"Invoice is in {currency} but the PO is in {matched_po.get('currency', 'USD')}")
+        checks.append({"rule": "Currency", "status": "FAIL", "detail": f"{currency} vs PO {matched_po.get('currency', 'USD')}"})
+    if total_val is not None and total_val <= 0:
+        blockers.append("Total is zero or negative (credit notes are handled manually)")
+        checks.append({"rule": "Positive Amount", "status": "FAIL", "detail": f"Total ${total_val:,.2f}"})
+
     # Check 2: Duplicate Detection (File hash OR Semantic Vendor+Invoice#)
     dup_run = None
     inv_num = extracted.get("invoice_number")
@@ -429,7 +502,7 @@ def process_invoice_stream(
         if prev.get("file_hash") == file_hash:
             dup_run = prev
             break
-        if matched_vendor and inv_num and prev.get("invoice_number") == inv_num and prev.get("vendor_name") == matched_vendor["name"]:
+        if matched_vendor and inv_num and _norm(prev.get("invoice_number")) == _norm(inv_num) and prev.get("vendor_name") == matched_vendor["name"]:
             dup_run = prev
             break
 
@@ -477,7 +550,7 @@ def process_invoice_stream(
             "status": "SKIPPED",
             "detail": f"Skipped — duplicate of {dup_run['run_id']} (PO balance already updated)",
         })
-    elif matched_po and inv_total is not None and remaining_po_balance is not None:
+    elif matched_po and not po_vendor_mismatch and inv_total is not None and remaining_po_balance is not None:
         variance = round(inv_total - remaining_po_balance, 2)
         variance_pct = round((variance / remaining_po_balance) * 100, 2) if remaining_po_balance > 0 else 100.0
         if variance <= 0:
@@ -508,13 +581,16 @@ def process_invoice_stream(
                 "detail": f"+${variance:,.2f} (+{variance_pct}%) exceeds {policy['review_band_pct']}% cap",
             })
 
+    needs_signoff = inv_total is not None and inv_total > policy["auto_approve_max_amount"]
+    if needs_signoff:
+        warnings.append(f"Amount is above the ${policy['auto_approve_max_amount']:,.0f} auto-approval limit")
+
     # Check 5: Implied PO / Scanned PDF Confidence Gate
     if po_match_type == "implied":
         warnings.append("PO was matched by implication (no explicit PO # on invoice) — human confirmation recommended")
     if doc_type == "scanned_pdf":
         warnings.append("Source document is a scanned image PDF — verify OCR accuracy before payment")
 
-    time.sleep(0.3)
     d4 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         4,
@@ -552,7 +628,7 @@ def process_invoice_stream(
                 + "\n".join(f"- {b}" for b in blockers)
                 + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nZamp Accounts Payable"
             )
-    elif po_match_type == "implied" or doc_type == "scanned_pdf" or any("requires AP Analyst" in w for w in warnings):
+    elif needs_signoff or po_match_type == "implied" or doc_type == "scanned_pdf" or any("requires AP Analyst" in w for w in warnings):
         decision = "NEEDS_REVIEW"
         action = "Route to AP Analyst queue for 1-click confirmation."
         reasoning = "Routed for review: " + "; ".join(warnings) + "."
@@ -572,7 +648,6 @@ def process_invoice_stream(
                 po["already_invoiced_amount"] = round(po["already_invoiced_amount"] + inv_total, 2)
                 po["status"] = "closed" if po["already_invoiced_amount"] >= po["total_amount"] else "partially_invoiced"
 
-    time.sleep(0.2)
     d5 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         5,
@@ -588,7 +663,18 @@ def process_invoice_stream(
         f"Final Decision: {decision} — {action}",
     )
 
+    po_math = None
+    if matched_po and not po_vendor_mismatch and not dup_run and inv_total is not None:
+        po_math = {
+            "po_total": matched_po["total_amount"],
+            "previously_invoiced": round(matched_po["total_amount"] - remaining_po_balance, 2),
+            "remaining": remaining_po_balance,
+            "this_invoice": inv_total,
+            "over_by": round(max(0.0, inv_total - remaining_po_balance), 2),
+        }
+
     run_record = {
+        "po_math": po_math,
         "run_id": run_id,
         "filename": filename,
         "file_hash": file_hash,

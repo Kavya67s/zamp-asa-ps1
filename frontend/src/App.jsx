@@ -112,7 +112,7 @@ function StageHumanView({ stage }) {
       <div className="space-y-3 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
           <span>Method: <strong className="text-slate-900">{d.extraction_method}</strong></span>
-          <span>Confidence: <strong className="text-slate-900">{Math.round((d.confidence || 0) * 100)}%</strong></span>
+          <span>Mandatory fields found: <strong className="text-slate-900">{d.mandatory_fields_found || '—'}</strong></span>
         </div>
         {d.missing_critical_fields?.length > 0 && (
           <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-md px-3 py-2 font-medium">
@@ -231,6 +231,7 @@ export default function App() {
   const [expandedStages, setExpandedStages] = useState({});
   const [rawJsonStages, setRawJsonStages] = useState({});
   const [copiedEmail, setCopiedEmail] = useState(false);
+  const [error, setError] = useState('');
 
   const fileInputRef = useRef(null);
 
@@ -264,6 +265,10 @@ export default function App() {
   }, []);
 
   const consumeSSEStream = async (response) => {
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.detail || `Request failed (${response.status})`);
+    }
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -279,7 +284,9 @@ export default function App() {
         const line = part.trim();
         if (!line.startsWith('data:')) continue;
         const payload = JSON.parse(line.slice(5).trim());
-        if (payload.event === 'stage') {
+        if (payload.event === 'error') {
+          throw new Error(payload.data.message);
+        } else if (payload.event === 'stage') {
           setLiveStages((prev) => [...prev, payload.data]);
         } else if (payload.event === 'complete') {
           setCurrentRun(payload.data);
@@ -291,6 +298,7 @@ export default function App() {
   };
 
   const runSample = async (filename) => {
+    setError('');
     setActiveTab('live');
     setIsRunning(true);
     setActiveFilename(filename);
@@ -307,12 +315,14 @@ export default function App() {
       await consumeSSEStream(res);
     } catch (e) {
       console.error(e);
+      setError(e.message);
       setIsRunning(false);
     }
   };
 
   const handleFileUpload = async (file) => {
     if (!file) return;
+    setError('');
     setActiveTab('live');
     setIsRunning(true);
     setActiveFilename(file.name);
@@ -335,6 +345,7 @@ export default function App() {
         await consumeSSEStream(res);
       } catch (e) {
         console.error(e);
+        setError(e.message);
         setIsRunning(false);
       }
     };
@@ -373,8 +384,11 @@ export default function App() {
     });
     if (res.ok) {
       const data = await res.json();
+      setError('');
       setCurrentRun(data.run);
       await fetchAll();
+    } else {
+      setError((await res.json().catch(() => ({}))).detail || 'Could not resolve this run');
     }
   };
 
@@ -418,7 +432,7 @@ export default function App() {
     <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
       {/* Top Navbar */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 py-3 min-h-16 flex flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <div className="w-9 h-9 rounded-lg bg-indigo-600 text-white flex items-center justify-center font-bold text-lg shadow-sm">
               Z
@@ -438,7 +452,7 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={() => {
                 setShowPolicyPanel(!showPolicyPanel);
@@ -570,10 +584,15 @@ export default function App() {
 
       {/* Main Content */}
       <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 flex-1">
+        {error && (
+          <div role="alert" className="mb-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800">
+            {error}
+          </div>
+        )}
         {activeTab === 'live' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left Sidebar: Inputs & Test Scenarios */}
-            <div className="lg:col-span-4 space-y-5">
+            <div className="lg:col-span-4 space-y-5 min-w-0">
               {/* Upload Box */}
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-slate-500 mb-3">
@@ -584,7 +603,10 @@ export default function App() {
                   type="file"
                   accept="application/pdf"
                   className="hidden"
-                  onChange={(e) => handleFileUpload(e.target.files?.[0])}
+                  onChange={(e) => {
+                    handleFileUpload(e.target.files?.[0]);
+                    e.target.value = ''; // allow re-selecting the same file
+                  }}
                 />
                 <button
                   onClick={() => fileInputRef.current?.click()}
@@ -659,7 +681,7 @@ export default function App() {
             </div>
 
             {/* Right Panel: Decision Banner (Above Fold) + Live Execution Pipeline */}
-            <div className="lg:col-span-8 space-y-5">
+            <div className="lg:col-span-8 space-y-5 min-w-0">
               {!activeFilename && liveStages.length === 0 ? (
                 <div className="bg-white rounded-xl border border-slate-200 p-12 text-center shadow-sm">
                   <div className="w-12 h-12 rounded-full bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto mb-3">
@@ -776,6 +798,19 @@ export default function App() {
                           </div>
                         </div>
 
+                        {currentRun.po_math && (
+                          <div className="mt-3 bg-white/85 rounded-lg p-3 border border-white text-xs text-slate-700">
+                            <span className="font-semibold text-slate-900">The math in one line: </span>
+                            PO {formatCurrency(currentRun.po_math.po_total)} − already invoiced{' '}
+                            {formatCurrency(currentRun.po_math.previously_invoiced)} ={' '}
+                            {formatCurrency(currentRun.po_math.remaining)} left. This invoice is{' '}
+                            {formatCurrency(currentRun.po_math.this_invoice)}
+                            {currentRun.po_math.over_by > 0
+                              ? `, ${formatCurrency(currentRun.po_math.over_by)} over.`
+                              : ', which fits.'}
+                          </div>
+                        )}
+
                         {/* Vendor Clarification Draft if Rejected */}
                         {currentRun.vendor_email_draft && (
                           <div className="mt-4 bg-white rounded-lg border border-rose-200 p-3.5">
@@ -876,7 +911,7 @@ export default function App() {
                               <div className="flex items-center gap-2 shrink-0 ml-2">
                                 <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
                                   <Clock className="w-3 h-3" />
-                                  {st.duration_ms}ms
+                                  {st.duration_ms || "<1"}ms
                                 </span>
                                 {isOpen ? (
                                   <ChevronDown className="w-4 h-4 text-slate-400" />

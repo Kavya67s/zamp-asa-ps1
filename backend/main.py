@@ -1,13 +1,15 @@
 import base64
 import json
+import logging
 import os
+import time
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from engine import load_state, process_invoice_stream, reset_state, save_state
+from engine import STATE_LOCK, load_state, process_invoice_stream, reset_state, save_state
 
 app = FastAPI(title="Zamp AP Invoice Control Plane", version="1.0.0")
 
@@ -17,6 +19,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+MAX_PDF_BYTES = 10 * 1024 * 1024
 
 SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "sample_invoices")
 
@@ -57,6 +61,18 @@ SAMPLE_METADATA = [
         "description": "VoltEdge Supplies · Missing Invoice # & Date · Line items sum to $2,100 vs stated total $2,450.",
     },
 ]
+
+
+def sse(filename: str, pdf_bytes: bytes, api_key: str):
+    try:
+        with STATE_LOCK:
+            events = list(process_invoice_stream(filename, pdf_bytes, api_key))
+        for evt in events:
+            yield f"data: {json.dumps(evt)}\n\n"
+            time.sleep(0.25)  # reveal stages one by one in the UI
+    except Exception:
+        logging.exception("Pipeline failed for %s", filename)
+        yield f"data: {json.dumps({'event': 'error', 'data': {'message': 'Processing failed. Nothing was approved.'}})}\n\n"
 
 
 class ProcessSampleRequest(BaseModel):
@@ -112,18 +128,20 @@ def get_procurement():
 
 @app.post("/api/procurement/reset")
 def reset_procurement():
-    state = reset_state()
-    return {"status": "reset", "runs_count": len(state["runs"])}
+    with STATE_LOCK:
+        state = reset_state()
+        return {"status": "reset", "runs_count": len(state["runs"])}
 
 
 @app.post("/api/policy")
 def update_policy(req: PolicyUpdateRequest):
-    state = load_state()
-    state["policy"]["po_tolerance_pct"] = max(0.0, min(50.0, req.po_tolerance_pct))
-    state["policy"]["po_tolerance_abs"] = max(0.0, req.po_tolerance_abs)
-    state["policy"]["review_band_pct"] = max(state["policy"]["po_tolerance_pct"], min(50.0, req.review_band_pct))
-    save_state(state)
-    return {"policy": state["policy"]}
+    with STATE_LOCK:
+        state = load_state()
+        state["policy"]["po_tolerance_pct"] = max(0.0, min(50.0, req.po_tolerance_pct))
+        state["policy"]["po_tolerance_abs"] = max(0.0, req.po_tolerance_abs)
+        state["policy"]["review_band_pct"] = max(state["policy"]["po_tolerance_pct"], min(50.0, req.review_band_pct))
+        save_state(state)
+        return {"policy": state["policy"]}
 
 
 @app.get("/api/runs")
@@ -143,11 +161,7 @@ def process_sample_stream(req: ProcessSampleRequest):
 
     api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
 
-    def event_generator():
-        for evt in process_invoice_stream(safe_name, pdf_bytes, api_key):
-            yield f"data: {json.dumps(evt)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(sse(safe_name, pdf_bytes, api_key), media_type="text/event-stream")
 
 
 @app.post("/api/process/upload/stream")
@@ -158,36 +172,45 @@ def process_upload_stream(req: ProcessUploadRequest):
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid base64 PDF: {exc}")
 
+    if len(pdf_bytes) > MAX_PDF_BYTES:
+        raise HTTPException(status_code=413, detail="PDF is larger than 10 MB")
+
     api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
 
-    def event_generator():
-        for evt in process_invoice_stream(req.filename, pdf_bytes, api_key):
-            yield f"data: {json.dumps(evt)}\n\n"
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(sse(req.filename, pdf_bytes, api_key), media_type="text/event-stream")
 
 
 @app.post("/api/runs/{run_id}/resolve")
 def resolve_run(run_id: str, req: ResolveRequest):
-    state = load_state()
-    target = next((r for r in state["runs"] if r["run_id"] == run_id), None)
-    if not target:
-        raise HTTPException(status_code=404, detail="Run not found")
+    action = req.action.upper()
+    if action not in ("APPROVE", "REJECT"):
+        raise HTTPException(status_code=400, detail="Action must be APPROVE or REJECT")
+    with STATE_LOCK:
+        state = load_state()
+        target = next((r for r in state["runs"] if r["run_id"] == run_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="Run not found")
+        if target["decision"] != "NEEDS_REVIEW":
+            raise HTTPException(status_code=409, detail=f"Run is already {target['decision']}; only runs awaiting review can be resolved")
 
-    if req.action.upper() == "APPROVE":
-        target["decision"] = "APPROVED"
-        target["human_resolution"] = {"action": "APPROVED_BY_ANALYST", "note": req.note or "Confirmed by AP Analyst"}
-        po_num = target.get("po_number")
-        amt = target.get("total_amount") or 0.0
-        for po in state["purchase_orders"]:
-            if po["po_number"] == po_num:
-                po["already_invoiced_amount"] = round(po["already_invoiced_amount"] + amt, 2)
-                po["status"] = "closed" if po["already_invoiced_amount"] >= po["total_amount"] else "partially_invoiced"
-    else:
-        target["decision"] = "REJECTED"
-        target["human_resolution"] = {"action": "REJECTED_BY_ANALYST", "note": req.note or "Rejected by AP Analyst"}
+        if action == "APPROVE":
+            amt = target.get("total_amount") or 0.0
+            po = next((p for p in state["purchase_orders"] if p["po_number"] == target.get("po_number")), None)
+            if not po:
+                raise HTTPException(status_code=409, detail="No purchase order to pay against")
+            # The balance may have moved since this invoice was queued, so check it again.
+            remaining = round(po["total_amount"] - po["already_invoiced_amount"], 2)
+            if amt > round(remaining * (1 + state["policy"]["review_band_pct"] / 100), 2):
+                raise HTTPException(status_code=409, detail=f"Only ${remaining:,.2f} is left on {po['po_number']}; this invoice is ${amt:,.2f}")
+            po["already_invoiced_amount"] = round(po["already_invoiced_amount"] + amt, 2)
+            po["status"] = "closed" if po["already_invoiced_amount"] >= po["total_amount"] else "partially_invoiced"
+            target["decision"] = "APPROVED"
+            target["human_resolution"] = {"action": "APPROVED_BY_ANALYST", "note": req.note or "Confirmed by AP Analyst"}
+        else:
+            target["decision"] = "REJECTED"
+            target["human_resolution"] = {"action": "REJECTED_BY_ANALYST", "note": req.note or "Rejected by AP Analyst"}
 
-    save_state(state)
+        save_state(state)
     return {"run": target}
 
 

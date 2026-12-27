@@ -100,8 +100,43 @@ def main():
     r8 = run_pipeline("corrupted.pdf", b"not-a-pdf-stream")
     assert r8["decision"] == "REJECTED", f"Expected REJECTED, got {r8['decision']}"
 
+    # Regression tests for payment-control gaps
+    import main as api
+
+    def simple(vendor, num, po, amount, currency="USD"):
+        meta = [f"Invoice #: {num}", "Invoice Date: 2026-12-27", f"Currency: {currency}"]
+        meta += [f"PO Reference: {po}"] if po else []
+        return make_pdf_bytes([vendor], meta, [("Services", "1", amount, amount)],
+                              [f"Subtotal: {amount}", "Tax (0.0%): $0.00", f"Total Due: {amount}"])
+
+    must_reject = {
+        "unapproved vendor citing open PO": simple("Rogue Shell LLC", "R-1", "PO-2026-0881", "$4,000.00"),
+        "another vendor's PO": simple("VoltEdge Supplies Ltd.", "X-1", "PO-2026-0881", "$4,000.00"),
+        "unapproved vendor, no PO": simple("Rogue Shell LLC", "R-2", None, "$900.00"),
+        "currency mismatch": simple("VoltEdge Supplies Ltd.", "E-1", "PO-2026-0930", "$2,100.00", "EUR"),
+        "negative total": simple("VoltEdge Supplies Ltd.", "N-1", "PO-2026-0930", "-$500.00"),
+    }
+    for label, pdf in must_reject.items():
+        engine.reset_state()
+        assert run_pipeline("t.pdf", pdf)["decision"] == "REJECTED", label
+
     engine.reset_state()
-    print("ALL 8 EXTENDED TEST SCENARIOS PASSED!")
+    run_pipeline("a.pdf", simple("CloudScale Infrastructure Inc.", "INV-500", "PO-2026-0881", "$1,000.00"))
+    dup = run_pipeline("b.pdf", simple("CloudScale Infrastructure Inc.", "inv 500", "PO-2026-0881", "$1,000.00"))
+    assert dup["decision"] == "REJECTED", "reformatted duplicate"
+
+    engine.reset_state()
+    with open(os.path.join(SAMPLES_DIR, "INV-SCAN-774.pdf"), "rb") as f:
+        queued = run_pipeline("INV-SCAN-774.pdf", f.read())
+    api.resolve_run(queued["run_id"], api.ResolveRequest(action="APPROVE"))
+    try:
+        api.resolve_run(queued["run_id"], api.ResolveRequest(action="APPROVE"))
+        raise AssertionError("double approval was allowed")
+    except api.HTTPException as exc:
+        assert exc.status_code == 409
+
+    engine.reset_state()
+    print("ALL 8 SCENARIOS + 7 PAYMENT-CONTROL TESTS PASSED!")
 
 
 if __name__ == "__main__":
