@@ -263,7 +263,7 @@ def resolve_run(run_id: str, req: ResolveRequest):
         if target.get("stages"):
             target["stages"][-1]["summary"] = f"Final Decision: {target['decision']} by AP Analyst"
             target["stages"][-1]["status"] = "passed" if target["decision"] == "APPROVED" else "failed"
-        target["summary"] = f"{target['human_resolution']['note']}. Originally: {target['summary']}"
+        target["summary"] = f"{target['human_resolution']['note'].rstrip(' .')}. Originally: {target['summary']}"
         save_state(state)
     return {"run": target}
 

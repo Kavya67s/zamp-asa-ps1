@@ -441,6 +441,7 @@ export default function App() {
       }),
     });
     if (res.ok) {
+      setError('');
       setShowPolicyPanel(false);
       await fetchAll();
     } else {
@@ -502,7 +503,7 @@ export default function App() {
 
   // The seeded prior installment is ledger history, not something this process decided.
   const processed = runs.filter((r) => !r.run_id.startsWith('RUN-SEED'));
-  const visibleRuns = statusFilter === 'ALL' ? runs : runs.filter((r) => r.decision === statusFilter);
+  const visibleRuns = statusFilter === 'ALL' ? processed : processed.filter((r) => r.decision === statusFilter);
 
   const stats = {
     total: processed.length,
@@ -562,7 +563,7 @@ export default function App() {
               title="Configure live PO tolerance rules"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              Policy ({policyForm.po_tolerance_pct}% / ${policyForm.po_tolerance_abs})
+              Policy ({procurement.policy?.po_tolerance_pct ?? 2}% / ${procurement.policy?.po_tolerance_abs ?? 150})
             </button>
 
             <button
@@ -699,7 +700,7 @@ export default function App() {
           </div>
         )}
         {activeTab === 'rules' ? (
-          <HowItDecides policy={procurement.policy || policyForm} />
+          <HowItDecides policy={procurement.policy?.po_tolerance_pct != null ? procurement.policy : policyForm} />
         ) : activeTab === 'live' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left Sidebar: Inputs & Test Scenarios */}
@@ -1121,7 +1122,7 @@ export default function App() {
                 <div className="text-2xl font-bold text-amber-700 mt-1">{stats.review}</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-                <div className="text-xs text-indigo-600 font-medium">Handled Without A Person</div>
+                <div className="text-xs text-indigo-600 font-medium">Auto-Approved Rate</div>
                 <div className="text-2xl font-bold text-indigo-700 mt-1">{stats.touchlessRate}%</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
@@ -1155,18 +1156,23 @@ export default function App() {
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase text-slate-500 font-semibold">
-                      <th className="px-4 py-2.5">Processed</th>
-                      <th className="px-4 py-2.5">Run ID</th>
-                      <th className="px-4 py-2.5">File</th>
-                      <th className="px-4 py-2.5">Vendor</th>
-                      <th className="px-4 py-2.5">Invoice #</th>
-                      <th className="px-4 py-2.5">PO #</th>
-                      <th className="px-4 py-2.5">Amount</th>
-                      <th className="px-4 py-2.5">Decision</th>
-                      <th className="px-4 py-2.5">Why</th>
+                      <th className="px-3 py-2.5">Processed</th>
+                      <th className="px-3 py-2.5">Run ID</th>
+                      <th className="px-3 py-2.5">File</th>
+                      <th className="px-3 py-2.5">Vendor</th>
+                      <th className="px-3 py-2.5">Invoice #</th>
+                      <th className="px-3 py-2.5">PO #</th>
+                      <th className="px-3 py-2.5">Amount</th>
+                      <th className="px-3 py-2.5">Decision</th>
+                      <th className="px-3 py-2.5">Why</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
+                    {visibleRuns.length === 0 && (
+                      <tr>
+                        <td colSpan={9} className="px-3 py-6 text-center text-slate-500">No invoices to show yet.</td>
+                      </tr>
+                    )}
                     {visibleRuns.map((r) => {
                       const st = DECISION_STYLES[r.decision] || DECISION_STYLES.NEEDS_REVIEW;
                       return (
@@ -1177,15 +1183,15 @@ export default function App() {
                           tabIndex={0}
                           className="hover:bg-slate-50 cursor-pointer transition"
                         >
-                          <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                          <td className="px-3 py-3 text-slate-600 whitespace-nowrap">
                             {new Date(r.processed_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
                           </td>
-                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-600">{r.run_id}</td>
-                          <td className="px-4 py-3 font-medium text-slate-900">{r.filename}</td>
-                          <td className="px-4 py-3 text-slate-700">{r.vendor_name}</td>
-                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-700">{r.invoice_number}</td>
-                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-700">{r.po_number}</td>
-                          <td className="px-4 py-3 font-mono font-semibold text-slate-900">
+                          <td className="px-3 py-3 font-mono whitespace-nowrap text-slate-600">{r.run_id}</td>
+                          <td className="px-3 py-3 font-medium text-slate-900">{r.filename}</td>
+                          <td className="px-3 py-3 text-slate-700">{r.vendor_name}</td>
+                          <td className="px-3 py-3 font-mono whitespace-nowrap text-slate-700">{r.invoice_number}</td>
+                          <td className="px-3 py-3 font-mono whitespace-nowrap text-slate-700">{r.po_number}</td>
+                          <td className="px-3 py-3 font-mono font-semibold text-slate-900">
                             {formatCurrency(r.total_amount)}
                           </td>
                           <td className="px-4 py-3">
@@ -1193,8 +1199,8 @@ export default function App() {
                               {st.label}
                             </span>
                           </td>
-                          <td className="px-4 py-3 text-slate-600 max-w-xs truncate" title={r.summary}>
-                            {r.run_id.startsWith('RUN-SEED') ? 'Sample data: an earlier payment on this PO' : r.summary}
+                          <td className="px-3 py-3 text-slate-600 max-w-[11rem] truncate" title={r.summary}>
+                            {r.summary}
                           </td>
                         </tr>
                       );

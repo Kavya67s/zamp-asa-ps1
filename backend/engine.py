@@ -525,8 +525,11 @@ def process_invoice_stream(
     found_elsewhere = None
     if not matched_vendor:
         # The first line may be a page number or the buyer's block: look for an approved legal name.
-        page_text = _norm_name(raw_text)
-        found_elsewhere = next((v for v in state["approved_vendors"] if _norm_name(v["name"]) in page_text), None)
+        name_lines = {
+            _norm_name(re.sub(r"^\s*(from|vendor|supplier|sold by)\s*:", "", part, flags=re.IGNORECASE))
+            for ln in raw_text.splitlines() for part in ln.split("|")
+        }
+        found_elsewhere = next((v for v in state["approved_vendors"] if _norm_name(v["name"]) in name_lines), None)
         matched_vendor = found_elsewhere
         tax_conflict = bool(found_elsewhere and tax_id and re.sub(r"\D", "", tax_id) not in registered)
 
@@ -631,7 +634,8 @@ def process_invoice_stream(
     if matched_vendor and _norm_name(extracted.get("vendor_name")) not in [
         _norm_name(x) for x in [matched_vendor["name"], *matched_vendor.get("aliases", [])]
     ]:
-        warnings.append(f"Matched {matched_vendor['name']} by tax ID only; the name on the invoice is '{extracted.get('vendor_name')}'")
+        how = "" if found_elsewhere else " by tax ID only"
+        warnings.append(f"Matched {matched_vendor['name']}{how}; the name on the invoice is '{extracted.get('vendor_name')}'")
         checks.append({"rule": "Vendor Name", "status": "WARN", "detail": "Confirm this is the same company before paying"})
 
     if explicit_po and matched_po and matched_po["po_number"].upper() != explicit_po.upper():
@@ -745,6 +749,7 @@ def process_invoice_stream(
     subtotal_val = extracted.get("subtotal")
     tax_amt = extracted.get("tax_amount") or 0.0
     adjust = extracted.get("adjustments") or 0.0
+    charges = f" + Charges/discounts ({'-' if adjust < 0 else ''}${abs(adjust):,.2f})" if adjust else ""
     if items and inv_total is not None:
         items_sum = round(sum((li.get("amount") or 0.0) for li in items), 2)
         expected_total = round(items_sum + tax_amt + adjust, 2)
@@ -753,10 +758,10 @@ def process_invoice_stream(
             checks.append({
                 "rule": "Line-Item Math Reconciliation",
                 "status": "PASS",
-                "detail": f"Items (${items_sum:,.2f}) + Tax (${tax_amt:,.2f}) = ${inv_total:,.2f}",
+                "detail": f"Items (${items_sum:,.2f}) + Tax (${tax_amt:,.2f}){charges} = ${inv_total:,.2f}",
             })
         else:
-            blockers.append(f"Line-item math mismatch: items + tax = ${expected_total:,.2f}, but stated total = ${inv_total:,.2f} (diff ${math_diff:,.2f})")
+            blockers.append(f"Line-item math mismatch: items + tax{' and charges' if adjust else ''} = ${expected_total:,.2f}, but stated total = ${inv_total:,.2f} (diff ${math_diff:,.2f})")
             checks.append({
                 "rule": "Line-Item Math Reconciliation",
                 "status": "FAIL",
@@ -768,7 +773,7 @@ def process_invoice_stream(
             checks.append({
                 "rule": "Subtotal & Tax Reconciliation",
                 "status": "PASS",
-                "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax (${tax_amt:,.2f}) = ${inv_total:,.2f}",
+                "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax (${tax_amt:,.2f}){charges} = ${inv_total:,.2f}",
             })
         else:
             blockers.append(f"Total does not add up: subtotal + tax and charges = ${subtotal_val + tax_amt + adjust:,.2f}, but stated total = ${inv_total:,.2f}")
