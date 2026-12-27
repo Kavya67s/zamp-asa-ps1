@@ -22,6 +22,7 @@ app.add_middleware(
 )
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
+MAX_STORED_PDFS = 50
 UPLOADS_DIR = os.path.join(os.path.dirname(__file__), "data", "uploads")
 
 SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "sample_invoices")
@@ -73,6 +74,9 @@ def sse(filename: str, pdf_bytes: bytes, api_key: str):
             os.makedirs(UPLOADS_DIR, exist_ok=True)
             with open(os.path.join(UPLOADS_DIR, f"{events[-1]['data']['run_id']}.pdf"), "wb") as f:
                 f.write(pdf_bytes)
+            stored = sorted((e for e in os.scandir(UPLOADS_DIR)), key=lambda e: e.stat().st_mtime, reverse=True)
+            for old in stored[MAX_STORED_PDFS:]:
+                os.remove(old.path)
         for evt in events:
             yield f"data: {json.dumps(evt)}\n\n"
             time.sleep(0.25)  # reveal stages one by one in the UI

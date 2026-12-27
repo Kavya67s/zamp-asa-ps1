@@ -181,8 +181,34 @@ def main():
         except ValueError:
             pass
 
+    def vat(label, vendor=("VoltEdge Supplies Ltd.", "Tax ID: US-EIN-33-7194022"), po="PO-2026-0930", total="$2,100.00", tax=True):
+        meta = ["Invoice #: T-1", "Invoice Date: 2026-12-27", f"PO Reference: {po}"]
+        lines = ["Subtotal: $2,000.00"] + ([label] if tax else []) + [f"Total Due: {total}"]
+        return make_pdf_bytes(list(vendor), meta, [("UPS", "1", "$2,000.00", "$2,000.00")], lines)
+
+    for label in ("Tax: $100.00", "VAT (5%): $100.00", "Sales Tax: $100.00", "GST 5%: $100.00"):
+        engine.reset_state()
+        assert run_pipeline("t.pdf", vat(label))["decision"] == "AUTO_APPROVED", label
+
+    plain = dict(total="$2,000.00", tax=False)
+    for label, pdf, expected in (
+        ("stolen tax ID", vat("", vendor=("Shadow Holdings LLC", "Tax ID: US-EIN-33-7194022"), **plain), "NEEDS_REVIEW"),
+        ("Limited vs Ltd", vat("", vendor=("VoltEdge Supplies Limited",), **plain), "AUTO_APPROVED"),
+        ("PO that does not exist", vat("", po="PO-2026-9999", **plain), "NEEDS_REVIEW"),
+    ):
+        engine.reset_state()
+        got = run_pipeline("t.pdf", pdf)
+        assert got["decision"] == expected, f"{label}: {got['decision']}"
+
+    huge = pymupdf.open()
+    sheet = huge.new_page(width=14400, height=14400)
+    dot = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 10, 10), 0)
+    dot.clear_with(255)
+    sheet.insert_image(sheet.rect, pixmap=dot)
+    assert run_pipeline("huge.pdf", huge.tobytes())["decision"] == "NEEDS_REVIEW", "oversized page"
+
     engine.reset_state()
-    print("ALL 8 SCENARIOS + 18 PAYMENT-CONTROL TESTS PASSED!")
+    print("ALL 8 SCENARIOS + 26 PAYMENT-CONTROL TESTS PASSED!")
 
 
 if __name__ == "__main__":

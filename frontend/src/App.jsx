@@ -273,6 +273,7 @@ export default function App() {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let finished = false;
 
     while (true) {
       const { value, done } = await reader.read();
@@ -290,12 +291,14 @@ export default function App() {
         } else if (payload.event === 'stage') {
           setLiveStages((prev) => [...prev, payload.data]);
         } else if (payload.event === 'complete') {
+          finished = true;
           setCurrentRun(payload.data);
           setIsRunning(false);
           await fetchAll();
         }
       }
     }
+    if (!finished) throw new Error('The connection dropped before a decision. Check the Dashboard before re-running.');
   };
 
   const runSample = async (filename) => {

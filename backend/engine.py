@@ -87,6 +87,13 @@ def _norm(val) -> str:
     return re.sub(r"[^a-z0-9]", "", str(val or "").lower())
 
 
+def _norm_name(val) -> str:
+    text = str(val or "").lower()
+    for long, short in (("limited", "ltd"), ("incorporated", "inc"), ("corporation", "corp")):
+        text = re.sub(rf"\b{long}\b", short, text)
+    return _norm(text)
+
+
 def _to_number(val) -> float | None:
     if isinstance(val, (int, float)):
         return round(float(val), 2)
@@ -127,9 +134,9 @@ def sanitize_extraction(ex: dict) -> dict:
 
 def match_vendor(vendors: list, name, tax_id) -> tuple[dict | None, bool]:
     """Exact match on normalised legal name/alias, or on tax ID. Returns (vendor, tax_id_conflict)."""
-    n, t = _norm(name), _norm(tax_id)
+    n, t = _norm_name(name), _norm(tax_id)
     by_tax = next((v for v in vendors if t and t == _norm(v["tax_id"])), None)
-    by_name = next((v for v in vendors if n and n in [_norm(x) for x in [v["name"], *v.get("aliases", [])]]), None)
+    by_name = next((v for v in vendors if n and n in [_norm_name(x) for x in [v["name"], *v.get("aliases", [])]]), None)
     conflict = bool(t and by_name and _norm(by_name["tax_id"]) != t)
     return by_name or by_tax, conflict
 
@@ -223,10 +230,14 @@ def deterministic_extract(raw_text: str) -> dict:
         tax_mode = "embedded"
         tax_amount = 0.0
     else:
-        tax_m = re.search(r"Tax\s*\([^)]*\):\s*(\$?[\d,]+\.\d{2})", raw_text, re.IGNORECASE)
-        if tax_m:
-            tax_amount = _parse_money(tax_m.group(1)) or 0.0
-            tax_mode = "separated" if tax_amount > 0 else "none"
+        # Any common label (Tax, VAT, GST, Sales Tax...), and several lines add up (e.g. CGST + SGST).
+        found = re.findall(
+            r"^[ \t]*(?:Sales[ \t]+)?(?:Tax|VAT|GST|CGST|SGST|IGST|HST)\b[^:\n$€£]*:?\s*[$€£]?[ \t]*([\d,]+\.\d{2})[ \t]*$",
+            raw_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        tax_amount = round(sum(_parse_money(x) or 0.0 for x in found), 2)
+        tax_mode = "separated" if tax_amount > 0 else "none"
 
     return {
         "vendor_name": vendor_name,
@@ -313,6 +324,11 @@ def process_invoice_stream(
         yield {"event": "complete", "data": run_record}
         return
 
+    def render(page, dpi):
+        # Cap the longest side so an oversized page cannot exhaust memory or crash the run.
+        longest = max(page.rect.width, page.rect.height) or 1
+        return page.get_pixmap(dpi=max(1, min(dpi, int(2500 * 72 / longest))))
+
     page_count = len(doc)
     raw_text = "\n".join(page.get_text() for page in doc).strip()
     image_count = sum(len(page.get_images()) for page in doc)
@@ -323,13 +339,13 @@ def process_invoice_stream(
 
     if len(raw_text) < 25 and image_count > 0:
         doc_type = "scanned_pdf"
-        pix = doc[0].get_pixmap(dpi=160)
+        pix = render(doc[0], 160)
         png_bytes = pix.tobytes("png")
         if not gemini_api_key:
             ocr_pages = []
             detected_engine = None
             for pg in doc:
-                pg_png = pg.get_pixmap(dpi=160).tobytes("png")
+                pg_png = render(pg, 160).tobytes("png")
                 txt, eng_name = run_local_ocr(pg_png)
                 if txt:
                     ocr_pages.append(txt)
@@ -340,7 +356,7 @@ def process_invoice_stream(
             else:
                 ocr_engine_used = "Raster Image (Vision Required)"
     else:
-        pix = doc[0].get_pixmap(dpi=120)
+        pix = render(doc[0], 120)
         png_bytes = pix.tobytes("png")
 
     doc.close()
@@ -511,6 +527,16 @@ def process_invoice_stream(
         blockers.append("Total is zero or negative (credit notes are handled manually)")
         checks.append({"rule": "Positive Amount", "status": "FAIL", "detail": f"Total ${total_val:,.2f}"})
 
+    if matched_vendor and _norm_name(extracted.get("vendor_name")) not in [
+        _norm_name(x) for x in [matched_vendor["name"], *matched_vendor.get("aliases", [])]
+    ]:
+        warnings.append(f"Matched {matched_vendor['name']} by tax ID only; the name on the invoice is '{extracted.get('vendor_name')}'")
+        checks.append({"rule": "Vendor Name", "status": "WARN", "detail": "Confirm this is the same company before paying"})
+
+    if explicit_po and matched_po and matched_po["po_number"].upper() != explicit_po.upper():
+        warnings.append(f"Invoice cites {explicit_po}, which does not exist; {matched_po['po_number']} is our best guess")
+        checks.append({"rule": "Cited PO", "status": "WARN", "detail": f"{explicit_po} is not in procurement"})
+
     # Check 2: Duplicate Detection (File hash OR Semantic Vendor+Invoice#)
     dup_run = None
     inv_num = extracted.get("invoice_number")
@@ -640,7 +666,7 @@ def process_invoice_stream(
         warnings.append(f"Amount is above the ${policy['auto_approve_max_amount']:,.0f} auto-approval limit")
 
     # Check 5: Implied PO / Scanned PDF Confidence Gate
-    if po_match_type == "implied":
+    if po_match_type == "implied" and not explicit_po:
         warnings.append("PO was matched by implication (no explicit PO # on invoice) — human confirmation recommended")
     if doc_type == "scanned_pdf":
         warnings.append("Source document is a scanned image PDF — verify OCR accuracy before payment")
