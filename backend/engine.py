@@ -5,7 +5,7 @@ import re
 import time
 import threading
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Generator
 
 import pymupdf  # PyMuPDF
@@ -32,8 +32,11 @@ def load_state() -> dict:
 
 
 def save_state(state: dict) -> None:
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2)
+    # Write then swap, so a reader never sees a half-written ledger.
+    tmp = f"{STATE_PATH}.{uuid.uuid4().hex}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, allow_nan=False)
+    os.replace(tmp, STATE_PATH)
 
 
 def reset_state() -> dict:
@@ -88,6 +91,17 @@ def _to_number(val) -> float | None:
     if isinstance(val, (int, float)):
         return round(float(val), 2)
     return _parse_money(val) if isinstance(val, str) else None
+
+
+def parse_invoice_date(val) -> date | None:
+    text = str(val or "").strip()
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%m/%d/%Y", "%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y",
+                "%d %b %Y", "%d %B %Y", "%d-%b-%Y", "%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return None
 
 
 def sanitize_extraction(ex: dict) -> dict:
@@ -186,10 +200,10 @@ def deterministic_extract(raw_text: str) -> dict:
         qty_s = buffer[idx + 1]
         unit_s = buffer[idx + 2]
         amt_s = buffer[idx + 3]
-        if qty_s.isdigit() and "$" in unit_s and "$" in amt_s:
+        if re.fullmatch(r"\d[\d,]*(\.\d+)?", qty_s) and "$" in unit_s and "$" in amt_s:
             line_items.append({
                 "description": desc,
-                "qty": int(qty_s),
+                "qty": float(qty_s.replace(",", "")) if "." in qty_s else int(qty_s.replace(",", "")),
                 "unit_price": _parse_money(unit_s),
                 "amount": _parse_money(amt_s),
             })
@@ -264,6 +278,10 @@ def process_invoice_stream(
         doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
         if len(doc) == 0:
             raise ValueError("PDF contains 0 pages.")
+        if doc.needs_pass:
+            raise ValueError("PDF is password protected")
+        if len(doc) > 20:
+            raise ValueError("PDF has more than 20 pages")
     except Exception as exc:
         d1 = int((time.perf_counter() - t0) * 1000)
         yield emit_stage(
@@ -548,14 +566,36 @@ def process_invoice_stream(
                 "status": "FAIL",
                 "detail": f"Expected ${expected_total:,.2f} vs Stated ${inv_total:,.2f} (Discrepancy ${math_diff:,.2f})",
             })
-    elif subtotal_val is not None and inv_total is not None and abs(round(subtotal_val + tax_amt, 2) - inv_total) <= policy["math_rounding_tolerance"]:
-        checks.append({
-            "rule": "Subtotal & Tax Reconciliation",
-            "status": "PASS",
-            "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax ({extracted.get('tax_mode', 'none')}) = ${inv_total:,.2f}",
-        })
-    else:
-        checks.append({"rule": "Line-Item Math Reconciliation", "status": "WARN", "detail": "Unable to verify line items against total"})
+    elif inv_total is not None and subtotal_val is not None:
+        gap = round(inv_total - (subtotal_val + tax_amt), 2)
+        if abs(gap) <= policy["math_rounding_tolerance"]:
+            checks.append({
+                "rule": "Subtotal & Tax Reconciliation",
+                "status": "PASS",
+                "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax (${tax_amt:,.2f}) = ${inv_total:,.2f}",
+            })
+        else:
+            blockers.append(f"Total does not add up: subtotal + tax = ${subtotal_val + tax_amt:,.2f}, but stated total = ${inv_total:,.2f}")
+            checks.append({"rule": "Subtotal & Tax Reconciliation", "status": "FAIL", "detail": f"Discrepancy ${gap:,.2f}"})
+    elif inv_total is not None:
+        warnings.append("The total could not be checked against line items or a subtotal")
+        checks.append({"rule": "Line-Item Math Reconciliation", "status": "WARN", "detail": "Nothing to verify the total against"})
+
+    bad_lines = [
+        li for li in items
+        if isinstance(li.get("qty"), (int, float)) and li.get("unit_price") is not None and li.get("amount") is not None
+        and abs(li["qty"] * li["unit_price"] - li["amount"]) > policy["math_rounding_tolerance"]
+    ]
+    if bad_lines:
+        warnings.append(f"Quantity x unit price does not equal the line amount on {len(bad_lines)} line(s)")
+        checks.append({"rule": "Line Arithmetic", "status": "WARN", "detail": bad_lines[0]["description"]})
+
+    inv_date = extracted.get("invoice_date")
+    parsed_date = parse_invoice_date(inv_date)
+    if inv_date and (parsed_date is None or parsed_date > date.today() + timedelta(days=1)):
+        problem = "is not a recognisable date" if parsed_date is None else "is in the future"
+        warnings.append(f"Invoice date '{inv_date}' {problem}")
+        checks.append({"rule": "Invoice Date", "status": "WARN", "detail": f"{inv_date} {problem}"})
 
     # Check 4: PO Tolerance & Split-PO Balance (skip noisy overage if already flagged as duplicate)
     if dup_run:
@@ -649,7 +689,7 @@ def process_invoice_stream(
                 + "\n".join(f"- {b}" for b in blockers)
                 + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nZamp Accounts Payable"
             )
-    elif needs_signoff or lookalike or po_match_type == "implied" or doc_type == "scanned_pdf" or any("requires AP Analyst" in w for w in warnings):
+    elif needs_signoff or doc_type == "scanned_pdf" or po_match_type == "implied" or any(c["status"] == "WARN" for c in checks):
         decision = "NEEDS_REVIEW"
         action = "Route to AP Analyst queue for 1-click confirmation."
         reasoning = "Routed for review: " + "; ".join(warnings) + "."

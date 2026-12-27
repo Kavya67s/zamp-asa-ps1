@@ -151,8 +151,38 @@ def main():
     except api.HTTPException as exc:
         assert exc.status_code == 409
 
+    def voltedge(items, total, sub_total=None, day="2026-12-27"):
+        meta = ["Invoice #: V-1", f"Invoice Date: {day}", "PO Reference: PO-2026-0930"]
+        return make_pdf_bytes(["VoltEdge Supplies Ltd."], meta, items,
+                              [f"Subtotal: {sub_total or total}", "Tax (0.0%): $0.00", f"Total Due: {total}"])
+
+    ups = [("UPS", "1", "$2,100.00", "$2,100.00")]
+    cases = {
+        "decimal qty, wrong total": (voltedge([("Cable", "1.5", "$100.00", "$150.00")], "$2,000.00", "$150.00"), "REJECTED"),
+        "thousands qty, wrong total": (voltedge([("Cable", "1,000", "$0.15", "$150.00")], "$2,000.00", "$150.00"), "REJECTED"),
+        "line arithmetic": (voltedge([("UPS", "3", "$100.00", "$2,100.00")], "$2,100.00"), "NEEDS_REVIEW"),
+        "future date": (voltedge(ups, "$2,100.00", day="2031-01-01"), "NEEDS_REVIEW"),
+        "garbage date": (voltedge(ups, "$2,100.00", day="banana"), "NEEDS_REVIEW"),
+    }
+    for label, (pdf, expected) in cases.items():
+        engine.reset_state()
+        got = run_pipeline("t.pdf", pdf)["decision"]
+        assert got == expected, f"{label}: {got}"
+
+    locked = pymupdf.open()
+    locked.new_page().insert_text((50, 50), "secret")
+    data = locked.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="x", owner_pw="y")
+    assert run_pipeline("locked.pdf", data)["decision"] == "REJECTED", "password-protected PDF"
+
+    for bad in (float("nan"), float("inf"), -1.0):
+        try:
+            api.PolicyUpdateRequest(po_tolerance_pct=2, po_tolerance_abs=bad, review_band_pct=5)
+            raise AssertionError(f"policy accepted {bad}")
+        except ValueError:
+            pass
+
     engine.reset_state()
-    print("ALL 8 SCENARIOS + 9 PAYMENT-CONTROL TESTS PASSED!")
+    print("ALL 8 SCENARIOS + 18 PAYMENT-CONTROL TESTS PASSED!")
 
 
 if __name__ == "__main__":

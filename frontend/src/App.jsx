@@ -374,6 +374,8 @@ export default function App() {
     if (res.ok) {
       setShowPolicyPanel(false);
       await fetchAll();
+    } else {
+      setError('Those limits are not valid: use 0 to 50 for percentages and 0 to 10,000 for the dollar cap.');
     }
   };
 

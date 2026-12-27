@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from engine import STATE_LOCK, load_state, process_invoice_stream, reset_state, save_state
 
@@ -98,9 +98,9 @@ class ResolveRequest(BaseModel):
 
 
 class PolicyUpdateRequest(BaseModel):
-    po_tolerance_pct: float
-    po_tolerance_abs: float
-    review_band_pct: float
+    po_tolerance_pct: float = Field(ge=0, le=50, allow_inf_nan=False)
+    po_tolerance_abs: float = Field(ge=0, le=10_000, allow_inf_nan=False)
+    review_band_pct: float = Field(ge=0, le=50, allow_inf_nan=False)
 
 
 @app.get("/api/health")
