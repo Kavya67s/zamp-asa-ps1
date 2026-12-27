@@ -222,6 +222,7 @@ export default function App() {
   const [showPolicyPanel, setShowPolicyPanel] = useState(false);
   const [policyForm, setPolicyForm] = useState({ po_tolerance_pct: 2.0, po_tolerance_abs: 150.0, review_band_pct: 5.0 });
   const [previewPdf, setPreviewPdf] = useState(null);
+  const resultRef = useRef(null);
 
   // Live run state
   const [isRunning, setIsRunning] = useState(false);
@@ -261,6 +262,17 @@ export default function App() {
       console.error('Failed to load initial state', e);
     }
   };
+
+  // On a phone the result sits below the scenario list, so bring it into view when a run starts.
+  useEffect(() => {
+    if (isRunning && window.innerWidth < 1024) resultRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [isRunning]);
+
+  useEffect(() => {
+    const onKey = (e) => e.key === 'Escape' && setPreviewPdf(null);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
   useEffect(() => {
     fetchAll();
@@ -303,6 +315,7 @@ export default function App() {
   };
 
   const runSample = async (filename) => {
+    setReviewNote('');
     setError('');
     setActiveTab('live');
     setIsRunning(true);
@@ -326,6 +339,7 @@ export default function App() {
   };
 
   const handleFileUpload = async (file) => {
+    setReviewNote('');
     if (!file) return;
     setError('');
     setActiveTab('live');
@@ -407,6 +421,7 @@ export default function App() {
   };
 
   const inspectRun = (run) => {
+    setReviewNote('');
     setCurrentRun(run);
     setLiveStages(run.stages || []);
     setActiveFilename(run.filename);
@@ -712,7 +727,7 @@ export default function App() {
               ) : (
                 <>
                   {/* Active Run Header */}
-                  <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-center justify-between">
+                  <div ref={resultRef} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm flex items-center justify-between">
                     <div className="flex items-center gap-3">
                       <FileText className="w-5 h-5 text-indigo-600" />
                       <div>
@@ -773,12 +788,14 @@ export default function App() {
                                 value={reviewNote}
                                 onChange={(e) => setReviewNote(e.target.value)}
                                 aria-label="Review note"
-                                placeholder="Note for the audit trail (optional)"
+                                placeholder={currentRun.note_required ? 'Why is this safe to pay? (required)' : 'Note for the audit trail (optional)'}
                                 className="px-2.5 py-1.5 w-60 text-xs bg-white border border-slate-300 rounded-lg"
                               />
                               {currentRun.total_amount && !currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length && (
                               <button
                                 onClick={() => handleResolve(currentRun.run_id, 'APPROVE')}
+                                disabled={currentRun.note_required && !reviewNote.trim()}
+                                title={currentRun.note_required && !reviewNote.trim() ? 'Add a reason first' : undefined}
                                 className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm cursor-pointer"
                               >
                                 Approve &amp; Pay

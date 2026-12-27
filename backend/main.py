@@ -241,6 +241,8 @@ def resolve_run(run_id: str, req: ResolveRequest):
             failed = [s for s in target.get("stages", []) if s["stage"] == 4 and s["details"].get("blockers")]
             if failed or not target.get("total_amount"):
                 raise HTTPException(status_code=409, detail="This invoice failed safety checks, so it cannot be paid from here. Reject it or upload a corrected copy.")
+            if target.get("note_required") and not (req.note or "").strip():
+                raise HTTPException(status_code=422, detail="Write why this is safe to pay. It goes into the audit trail.")
             amt = target.get("total_amount") or 0.0
             po = next((p for p in state["purchase_orders"] if p["po_number"] == target.get("po_number")), None)
             if not po:

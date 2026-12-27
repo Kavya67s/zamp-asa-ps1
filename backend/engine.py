@@ -167,6 +167,29 @@ def page_rows(page) -> str:
     return "\n".join(" ".join(w[4] for w in sorted(words, key=lambda w: w[0])) for _, words in rows)
 
 
+MONEY = r"(?<![\d,.])(?:[$€£₹][ \t]*)?\d[\d,]*\.\d{2}(?![\d,.%])|[$€£₹][ \t]*\d[\d,]*(?![\d,.%])"
+TAX_ROW = re.compile(r"^(?:(?:state|sales|local)\s+)?(?:tax|vat|gst|cgst|sgst|igst|hst)\b(?!\s*(?:id\b|reg|no\b|number|invoice|#))", re.IGNORECASE)
+CHARGE_ROW = re.compile(
+    r"^(?:early[ \-]payment\s+|volume\s+|fuel\s+)?(discount|shipping|freight|handling|delivery|service fee|surcharge)\b",
+    re.IGNORECASE,
+)
+TOTAL_ROW = re.compile(
+    r"^(?:sub[ \-]?total|total|grand total|invoice total|amount due|balance due|net payable|amount payable|amount paid|currency)\b",
+    re.IGNORECASE,
+)
+# A row that is only a label and one amount ends the item table ("Total Care plan 1 $5 $5" does not).
+TABLE_END = re.compile(
+    r"^(?:(?:sub[ \-]?total|grand total|total(?: due| amount| payable)?|amount due)|(?:sales |state )?(?:tax|vat|gst))"
+    r"\s*(?:\([^)]*\))?\s*:?\s*(?:[A-Z]{3}\s*)?[$€£₹]?\s*[\d,]+(?:\.\d{2})?(?:\s*[A-Z]{3})?$",
+    re.IGNORECASE,
+)
+
+
+def last_amount(row: str) -> float | None:
+    found = re.findall(MONEY, row)
+    return _parse_money(found[-1]) if found else None
+
+
 def parse_line_items(rows: str) -> tuple[list, int]:
     """Items between the table header and the subtotal. Also counts money rows we could not read."""
     items, unread, in_table = [], 0, False
@@ -181,7 +204,7 @@ def parse_line_items(rows: str) -> tuple[list, int]:
             continue
         if not in_table:
             continue
-        if re.match(r"(sub[ \-]?total|total|tax\b)", ln, re.IGNORECASE):
+        if TABLE_END.match(ln):
             break
         m = item.match(ln)
         if m:
@@ -192,7 +215,7 @@ def parse_line_items(rows: str) -> tuple[list, int]:
                 "unit_price": _parse_money(m.group(3)),
                 "amount": _parse_money(m.group(4)),
             })
-        elif re.search(r"\d\.\d{2}\b", ln):
+        elif re.search(r"\d\.\d{2}\b|[$€£₹]\s?\d", ln) and not (TAX_ROW.match(ln) or CHARGE_ROW.match(ln) or TOTAL_ROW.match(ln)):
             unread += 1
     return items, unread
 
@@ -206,30 +229,36 @@ def deterministic_extract(raw_text: str, rows: str = "") -> dict:
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
 
     # Vendor name: typically first non-header line after BILL TO
-    vendor_name = None
+    def not_a_name(ln: str) -> bool:
+        return ln.upper().startswith(("INVOICE", "TAX INVOICE", "BILL TO")) or bool(
+            re.match(r"(Page \d|(From|Vendor|Supplier|Sold By)\s*:?$)", ln, re.IGNORECASE))
+
+    start = 0
     for i, ln in enumerate(lines):
         if ln.upper().startswith("BILL TO:") and ln[8:].strip():
-            if i + 1 < len(lines):
-                vendor_name = lines[i + 1]
+            start = i + 1
             break
+    vendor_name = next((ln for ln in lines[start:] if not not_a_name(ln)), None)
     if not vendor_name:
-        for ln in lines:
-            if not ln.upper().startswith(("INVOICE", "TAX INVOICE", "BILL TO")):
-                vendor_name = ln
-                break
+        vendor_name = next((ln for ln in lines if not not_a_name(ln)), None)
 
     if vendor_name:
+        vendor_name = re.sub(r"^(From|Vendor|Supplier|Sold By)\s*:\s*", "", vendor_name, flags=re.IGNORECASE)
         vendor_name = re.split(r"\s+(?=(?:Invoice|Tax ID|Date|Due Date|PO|Reference|Currency)\b)", vendor_name)[0].strip()
 
-    tax_id_match = re.search(
-        r"\b(?:Tax ID|EIN|VAT|GSTIN)(?:[ \t]*(?:Reg(?:istration)?\.?|No\.?|Number|#))*[ \t]*:?[ \t]*((?=[A-Z0-9\-]*\d{2})[A-Z0-9\-]{7,})",
-        raw_text, re.IGNORECASE,
+    tax_id_pattern = (
+        r"\b(?:Tax ID|EIN|VAT|GSTIN)(?:[ \t]*(?:Reg(?:istration)?\.?|No\.?|Number|#))*[ \t]*:?[ \t]*((?=[A-Z0-9\-]*\d{2})[A-Z0-9\-]{7,})"
     )
+    tax_ids = []
+    for ln in rows.splitlines():
+        for m in re.finditer(tax_id_pattern, ln, re.IGNORECASE):
+            if not re.search(r"(customer|buyer|client|your|bill(?:ed)? to)\W*(?:\w+\W*){0,2}$", ln[: m.start()], re.IGNORECASE):
+                tax_ids.append(m.group(1))
     value = r"((?:[A-Z]{1,6}[ ])?[A-Z0-9_/\-]*\d[A-Z0-9_/\-]*(?:[ ]\d+\b)*|\[MISSING\])"
     inv_num_match = re.search(r"\b(?:Invoice|Inv)\b\.?[ \t]*(?:#|No\b\.?|Number|ID\b)\s*:?\s*" + value, raw_text, re.IGNORECASE)
     if not inv_num_match:
         inv_num_match = re.search(r"\bInvoice[ \t]+([A-Z0-9_/\-]*\d[A-Z0-9_/\-]{2,})", raw_text, re.IGNORECASE)
-    inv_date_match = re.search(r"(?:Invoice Date|Date of Issue|Issue Date|^Date)\s*:\s*([^\n\r]+)", raw_text, re.IGNORECASE | re.MULTILINE)
+    inv_date_match = re.search(r"(?:Invoice Date|Date of Issue|Issue Date|^Date)\b[ \t]*:?\s*((?=[^\n\r]*\d)[^\n\r]+?)(?=\s+Due\b|[\n\r]|$)", raw_text, re.IGNORECASE | re.MULTILINE)
     due_date_match = re.search(r"Due Date:\s*([^\n\r]+)", raw_text, re.IGNORECASE)
     po_match = re.search(r"(?:PO Reference|PO\s*#):\s*(PO-\d{4}-\d+)", raw_text, re.IGNORECASE)
     if not po_match:
@@ -267,36 +296,33 @@ def deterministic_extract(raw_text: str, rows: str = "") -> dict:
         if total is not None:
             break
 
-    adjustments = 0.0
-    for m in re.finditer(
-        r"^[ \t]*(Discount|Shipping|Freight|Handling|Delivery)\b[^:\n]*:[ \t]*(-)?[ \t]*[$€£₹]?[ \t]*(-)?([\d,]+\.\d{2})[ \t]*$",
-        rows,
-        re.IGNORECASE | re.MULTILINE,
-    ):
-        amount = _parse_money(m.group(4)) or 0.0
-        adjustments += -amount if (m.group(1).lower() == "discount" or m.group(2) or m.group(3)) else amount
+    adjustments, tax_amount, tax_included = 0.0, 0.0, False
+    for ln in (x.strip() for x in rows.splitlines()):
+        charge, tax = CHARGE_ROW.match(ln), TAX_ROW.match(ln)
+        if not (charge or tax):
+            continue
+        if tax and re.search(r"\bincl(?:uded|\.|usive)?\b", ln, re.IGNORECASE):
+            tax_included = True
+            continue
+        amount = last_amount(ln)
+        if amount is None or any(item["description"] in ln for item in line_items):
+            continue
+        if tax:
+            tax_amount += amount
+        else:
+            negative = charge.group(1).lower() == "discount" or re.search(r"-\s*[$€£₹]?\s*\d|\([$€£₹]?\s*\d[\d,.]*\)", ln)
+            adjustments += -amount if negative else amount
 
     currency_m = re.search(r"Currency:\s*([A-Z]{3})\b", raw_text, re.IGNORECASE)
     currency = currency_m.group(1).upper() if currency_m else normalize_currency(total_marker or ("€" if "€" in raw_text else "£" if "£" in raw_text else "₹" if "₹" in raw_text else ""))
 
-    tax_mode = "none"
-    tax_amount = 0.0
-    if re.search(r"Tax:\s*Included", raw_text, re.IGNORECASE):
-        tax_mode = "embedded"
-        tax_amount = 0.0
-    else:
-        # Any common label (Tax, VAT, GST, Sales Tax...), and several lines add up (e.g. CGST + SGST).
-        found = re.findall(
-            r"^[ \t]*(?:Sales[ \t]+)?(?:Tax|VAT|GST|CGST|SGST|IGST|HST)\b[^:\n$€£]*:?\s*[$€£]?[ \t]*([\d,]+\.\d{2})[ \t]*$",
-            rows,
-            re.IGNORECASE | re.MULTILINE,
-        )
-        tax_amount = round(sum(_parse_money(x) or 0.0 for x in found), 2)
-        tax_mode = "separated" if tax_amount > 0 else "none"
+    tax_amount = 0.0 if tax_included else round(tax_amount, 2)
+    tax_mode = "embedded" if tax_included else ("separated" if tax_amount > 0 else "none")
 
     return {
         "vendor_name": vendor_name,
-        "vendor_tax_id": clean_field(tax_id_match),
+        "vendor_tax_id": tax_ids[0] if tax_ids else None,
+        "all_tax_ids": tax_ids,
         "invoice_number": clean_field(inv_num_match),
         "invoice_date": clean_field(inv_date_match),
         "due_date": clean_field(due_date_match),
@@ -396,7 +422,11 @@ def process_invoice_stream(
 
     rows = "\n".join(page_rows(page) for page in doc)
     # A page picture with only a stamp or footer of text is still a scan.
-    if image_count > 0 and len(raw_text) < 200 and not re.search(r"\d\.\d{2}", raw_text):
+    picture_page = any(
+        abs(pymupdf.Rect(info["bbox"]) & page.rect) > 0.6 * abs(page.rect)
+        for page in doc for info in page.get_image_info()
+    )
+    if picture_page or (image_count > 0 and len(raw_text) < 200 and not re.search(r"\d\.\d{2}", raw_text)):
         doc_type = "scanned_pdf"
         pix = render(doc[0], 160)
         png_bytes = pix.tobytes("png")
@@ -487,9 +517,18 @@ def process_invoice_stream(
     # STAGE 3: Vendor Verification & PO Matching
     # =========================================================================
     t0 = time.perf_counter()
-    matched_vendor, tax_conflict = match_vendor(
-        state["approved_vendors"], extracted.get("vendor_name"), extracted.get("vendor_tax_id")
-    )
+    # Any of the printed tax IDs may be the vendor's (VAT invoices often print both parties').
+    tax_id = extracted.get("vendor_tax_id")
+    registered = {re.sub(r"\D", "", v["tax_id"]) for v in state["approved_vendors"]}
+    tax_id = next((t for t in extracted.get("all_tax_ids") or [] if re.sub(r"\D", "", t) in registered), tax_id)
+    matched_vendor, tax_conflict = match_vendor(state["approved_vendors"], extracted.get("vendor_name"), tax_id)
+    found_elsewhere = None
+    if not matched_vendor:
+        # The first line may be a page number or the buyer's block: look for an approved legal name.
+        page_text = _norm_name(raw_text)
+        found_elsewhere = next((v for v in state["approved_vendors"] if _norm_name(v["name"]) in page_text), None)
+        matched_vendor = found_elsewhere
+        tax_conflict = bool(found_elsewhere and tax_id and re.sub(r"\D", "", tax_id) not in registered)
 
     matched_po = None
     po_match_type = "none"
@@ -616,11 +655,22 @@ def process_invoice_stream(
 
     if extracted.get("unread_rows"):
         doubt("Unread Lines", f"{extracted['unread_rows']} line(s) with amounts could not be read")
-    kind = re.search(r"^\W*(CREDIT NOTE|CREDIT MEMO|PRO[ \-]?FORMA|STATEMENT OF ACCOUNT|QUOTATION|QUOTE|ESTIMATE)\b", f"{raw_text}\n{rows}", re.IGNORECASE | re.MULTILINE)
+    titles = f"{raw_text}\n{rows}"
+    kind = re.search(
+        r"\b(CREDIT NOTE|CREDIT MEMO|PRO[ \-]?FORMA|STATEMENT OF ACCOUNT|ORDER CONFIRMATION|DELIVERY NOTE|PAYMENT RECEIPT|"
+        r"SALES QUOTATION|QUOTATION|DO NOT PAY|NOT AN INVOICE)\b", titles, re.IGNORECASE,
+    ) or re.search(r"^\W*(STATEMENT|QUOTE|ESTIMATE|DRAFT|CANCELLED|VOID)\b", titles, re.IGNORECASE | re.MULTILINE)
     if kind:
         doubt("Document Type", f"This looks like a {kind.group(1).lower()}, not a payable invoice")
     paid = re.search(r"(?:Balance Due\s*:?\s*[$€£₹]?\s*0\.00|Amount Paid\s*:?\s*[$€£₹]?\s*[1-9])", rows, re.IGNORECASE)
-    if paid:
+    paid = paid or re.search(
+        r"paid in full|amount outstanding|already paid|\bless\b[^\n]*\b(?:deposit|retainer|prepayment|paid)\b|"
+        r"(?:deposit|retainer|payments?) (?:received|applied|paid)|^(?:deposit|prepayment)\b",
+        rows, re.IGNORECASE | re.MULTILINE,
+    )
+    due = [last_amount(ln) for ln in rows.splitlines() if re.match(r"\s*(balance|amount) due\b", ln, re.IGNORECASE)]
+    due = [d for d in due if d is not None and extracted.get("total_amount") is not None and abs(d - extracted["total_amount"]) > 0.05]
+    if paid or due:
         doubt("Already Paid", "The document shows a payment already made or nothing left to pay")
     po_currency = matched_po.get("currency", "USD") if matched_po else "USD"
     other = sorted({c for c in re.findall(r"\b(USD|EUR|GBP|INR|CAD|AUD|NZD|SGD|HKD|JPY|CNY|CHF|AED)\b", rows)} - {po_currency})
@@ -639,6 +689,20 @@ def process_invoice_stream(
         absent = [x for x in (extracted.get("vendor_name"), extracted.get("po_reference")) if x and _norm(x) not in page]
         if absent:
             doubt("AI Cross-Check", f"AI returned text that is not on the page: {', '.join(absent)}")
+
+    numbers = {
+        _norm(n) for n in re.findall(
+            r"\bInv(?:oice)?\b\.?[ \t]*(?:#|No\b\.?|Number)[ \t]*:?[ \t]*([A-Z0-9_/\-]*\d[A-Z0-9_/\-]*)", raw_text, re.IGNORECASE)
+    }
+    if len(numbers) > 1:
+        doubt("Multiple Invoices", "This file contains more than one invoice number; only one can be processed")
+    expected = [w.lower() for w in (matched_po or {}).get("expected_items", [])]
+    described = " ".join(str(li.get("description", "")) for li in extracted.get("line_items") or []).lower()
+    if expected and described and not any(w in described for w in expected):
+        doubt("Goods vs PO", "None of the billed items look like what this PO was raised for")
+
+    if found_elsewhere:
+        doubt("Vendor Position", f"'{found_elsewhere['name']}' appears on the page but not as the sender; confirm who is billing")
 
     # Check 2: Duplicate Detection (File hash OR Semantic Vendor+Invoice#)
     dup_run = None
@@ -668,7 +732,8 @@ def process_invoice_stream(
             if p.get("decision") != "REJECTED"
             and p.get("vendor_name") == matched_vendor["name"]
             and p.get("total_amount") == extracted.get("total_amount")
-            and _norm((p.get("extracted") or {}).get("invoice_date")) == _norm(extracted.get("invoice_date")) != ""
+            and parse_invoice_date((p.get("extracted") or {}).get("invoice_date")) is not None
+            and parse_invoice_date((p.get("extracted") or {}).get("invoice_date")) == parse_invoice_date(extracted.get("invoice_date"))
         ), None)
     if lookalike:
         warnings.append(f"Possible duplicate: same vendor, amount and date as {lookalike['invoice_number']} ({lookalike['run_id']})")
@@ -728,6 +793,9 @@ def process_invoice_stream(
         warnings.append(f"Invoice date '{inv_date}' {problem}")
         checks.append({"rule": "Invoice Date", "status": "WARN", "detail": f"{inv_date} {problem}"})
 
+    if parsed_date and parsed_date < date.today() - timedelta(days=365):
+        doubt("Old Invoice", f"The invoice is dated {inv_date}, more than a year ago")
+
     # Check 4: PO Tolerance & Split-PO Balance (skip noisy overage if already flagged as duplicate)
     if dup_run:
         checks.append({
@@ -776,6 +844,23 @@ def process_invoice_stream(
     if doc_type == "scanned_pdf":
         warnings.append("Source document is a scanned image PDF — verify OCR accuracy before payment")
 
+    # Reject only what was fully read. If we may have misread the page, a problem that depends
+    # on our reading becomes a question for a person (who must say why if they approve).
+    printed_missing = "[MISSING]" in raw_text.upper()
+    not_understood = bool(extracted.get("unread_rows")) or any(
+        c["status"] == "WARN" and c["rule"] in ("Document Type", "Already Paid", "Multiple Invoices", "Number Format") for c in checks
+    )
+    softened = []
+    for b in list(blockers):
+        missing_read = b.startswith("Missing mandatory") and not printed_missing
+        math_read = b.startswith(("Line-item math", "Total does not")) and not_understood and not printed_missing
+        if missing_read or math_read:
+            blockers.remove(b)
+            softened.append(f"Please confirm on the document: {b}")
+    for message in softened:
+        warnings.append(message)
+        checks.append({"rule": "Needs a Human Read", "status": "WARN", "detail": message})
+
     d4 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         4,
@@ -792,12 +877,7 @@ def process_invoice_stream(
     t0 = time.perf_counter()
     # No total and no line items means we failed to read it; don't blame the vendor.
     unreadable = extracted.get("total_amount") is None and not extracted.get("line_items")
-    # Reject only what the document itself gets wrong. A field we could not find (and that is
-    # not printed as missing), or anything doubtful on a scan, goes to a person.
-    misread = bool(missing_critical) and "MISSING" not in raw_text.upper()
-    uncertain = not dup_run and bool(blockers) and (doc_type == "scanned_pdf" or (
-        misread and all(b.startswith(("Missing mandatory", "Line-item math", "Total does not")) for b in blockers)
-    ))
+    uncertain = not dup_run and bool(blockers) and doc_type == "scanned_pdf"
     if unreadable:
         decision = "NEEDS_REVIEW"
         action = "Key in or check this invoice by hand. No email has been drafted to the vendor."
@@ -892,6 +972,13 @@ def process_invoice_stream(
         "extracted": extracted,
         "stages": stages_log,
         "human_resolution": None,
+        # Approving past one of these needs a written reason.
+        "note_required": any(
+            c["status"] == "WARN" and c["rule"] in (
+                "Document Type", "Already Paid", "Multiple Invoices", "Unread Lines", "Needs a Human Read", "Goods vs PO",
+                "Look-alike Invoice", "Number Format", "Currency Mention", "AI Cross-Check", "Vendor Position", "Old Invoice")
+            for c in checks
+        ),
     }
     state["runs"].insert(0, run_record)
     save_state(state)

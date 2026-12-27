@@ -267,6 +267,56 @@ def main():
     beside = make_pdf_bytes(["VoltEdge Supplies Ltd."], ["CREDIT NOTE", *head], goods, ["Total Due: $2,000.00"])
     assert run_pipeline("t.pdf", beside)["decision"] == "NEEDS_REVIEW", "title sharing a row with the vendor"
 
+    # Second review: (label, pdf, decision). Never pay when unsure, never blame a vendor for our misread.
+    cs = ["CloudScale Infrastructure Inc."]
+    cs_meta = ["Invoice #: CS-1", "Invoice Date: 2026-12-18", "PO Reference: PO-2026-0881"]
+    k8s = [("Kubernetes cluster", "1", "$4,000.00", "$4,000.00")]
+
+    def cloud(total_lines, items=k8s, vendor=cs, meta=cs_meta):
+        return make_pdf_bytes(vendor, meta, items, total_lines)
+
+    std_tail = ["Subtotal: $4,000.00", "Tax (8%): $320.00", "Total Due: $4,320.00"]
+
+    def tail(*middle, total="$4,320.00"):
+        return ["Subtotal: $4,000.00", *middle, f"Total Due: {total}"]
+
+    for label, pdf, expected in (
+        ("baseline", cloud(std_tail), "AUTO_APPROVED"),
+        ("tax without $ or colon", cloud(tail("Tax (8%) 320.00")), "AUTO_APPROVED"),
+        ("tax with base amount", cloud(tail("Tax 8% on $4,000.00 $320.00")), "AUTO_APPROVED"),
+        ("embedded tax", cloud(["VAT included (8%) $320.00", "Total Due: $4,000.00"]), "AUTO_APPROVED"),
+        ("discount, no colon", cloud(tail("Tax: $320.00", "Discount -$200.00", total="$4,120.00")), "AUTO_APPROVED"),
+        ("fuel surcharge", cloud(tail("Fuel surcharge: $75.00", total="$4,075.00")), "AUTO_APPROVED"),
+        ("'Total Care' item", cloud(std_tail, [("Total Care for Kubernetes", "1", "$4,000.00", "$4,000.00")]), "AUTO_APPROVED"),
+        ("buyer tax id first", cloud(std_tail, vendor=cs + ["Customer Tax ID: 12-3456789", "Tax ID: 84-2910442"]), "AUTO_APPROVED"),
+        ("page number first", cloud(std_tail, vendor=["Page 1 of 1", *cs]), "AUTO_APPROVED"),
+        ("From: prefix", cloud(std_tail, vendor=["From: " + cs[0]]), "AUTO_APPROVED"),
+        ("deposit", cloud(std_tail + ["Less deposit received: -$2,000.00", "Balance Due: $2,320.00"]), "NEEDS_REVIEW"),
+        ("paid in full", cloud(std_tail + ["PAID IN FULL"]), "NEEDS_REVIEW"),
+        ("cancelled", cloud(std_tail, meta=cs_meta + ["CANCELLED"]), "NEEDS_REVIEW"),
+        ("order confirmation", cloud(std_tail, meta=cs_meta + ["ORDER CONFIRMATION"]), "NEEDS_REVIEW"),
+        ("two invoices", cloud(std_tail, meta=cs_meta + ["Invoice #: CS-2"]), "NEEDS_REVIEW"),
+        ("wrong goods", cloud(std_tail, [("Cruise tickets", "1", "$4,000.00", "$4,000.00")]), "NEEDS_REVIEW"),
+    ):
+        engine.reset_state()
+        got = run_pipeline("t.pdf", pdf)
+        assert got["decision"] == expected, f"{label}: {got['decision']} - {got['summary']}"
+
+    engine.reset_state()
+    run_pipeline("a.pdf", cloud(std_tail, meta=["Invoice #: CS-7", "Invoice Date: 12/18/2026", cs_meta[2]]))
+    again = run_pipeline("b.pdf", cloud(std_tail, meta=["Invoice #: CS-8", "Invoice Date: 18 Dec 2026", cs_meta[2]]))
+    assert again["decision"] != "AUTO_APPROVED", "same bill, date written differently"
+
+    # A flagged document cannot be approved without a written reason.
+    engine.reset_state()
+    held = run_pipeline("t.pdf", cloud(std_tail, meta=cs_meta + ["CANCELLED"]))
+    try:
+        api.resolve_run(held["run_id"], api.ResolveRequest(action="APPROVE", note="  "))
+        raise AssertionError("approved without a reason")
+    except api.HTTPException as e:
+        assert e.status_code == 422
+    assert api.resolve_run(held["run_id"], api.ResolveRequest(action="APPROVE", note="Vendor confirmed"))["run"]["decision"] == "APPROVED"
+
     columns = pymupdf.open()
     page = columns.new_page()
     for i, line in enumerate(["VoltEdge Supplies Ltd.", *head]):

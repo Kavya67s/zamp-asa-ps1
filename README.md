@@ -8,7 +8,7 @@ step visible. Built for the Zamp AI Solutions Analyst case study, PS-1.
 ## For an AP manager
 Clean invoices that match an approved purchase order are approved on their own. Anything uncertain (a scan, a
 missing PO number, a small overspend, a possible resend) waits for a person, who can open the invoice and decide.
-Anything wrong is rejected with a draft note to the vendor. Every decision records why.
+Anything clearly wrong is rejected with a draft note to the vendor; anything we may have misread goes to a person. Every decision records why.
 
 ## Try it
 Press **Reset**, then run the scenarios in this order (the duplicate needs the happy path first):

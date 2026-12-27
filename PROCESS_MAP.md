@@ -14,15 +14,25 @@ PDF → 1 Profile → 2 Extract → 3 Match → 4 Check → 5 Decide → AUTO_AP
 
 ## Decision rules
 
-**Reject** if any of: missing invoice number/date/vendor/total; vendor not approved; tax ID differs from the
-vendor record; no matching PO; PO belongs to another vendor; currency differs from the PO; total is zero or
-negative; duplicate (same file, or same vendor + invoice number ignoring punctuation); line items do not add up;
-overage above the review band (5%).
+The rule behind all of them: **reject only what was fully read. When unsure, ask a person.**
 
-**Send to a person** if any of: a field could not be found (and is not printed as missing); a scan fails any
-check other than duplicate; some amount lines could not be read; the page is a credit note, pro forma, quote or
-statement, or shows it is already paid; another currency is mentioned; more than one PO is cited; the AI read a total or invoice number that is not printed on the page; the vendor matched by tax ID but not by name; the cited PO does not exist but the line items fit another of that vendor's POs; the total cannot be checked; quantity x price differs from the line amount; the invoice date is unreadable or in the future; the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
-(2% and $150) and 5%; amount is above the $25,000 auto-approval limit.
+**Reject** if any of: a field is printed as missing; vendor not approved; tax ID differs from the vendor record;
+no matching PO; PO belongs to another vendor; currency differs from the PO; total is zero or negative; duplicate
+(same file, or same vendor + invoice number ignoring punctuation); the total does not add up and every line was
+understood; overage above the review band (5%).
+
+**Send to a person** (no email goes to the vendor) if any of:
+- *We may have misread it:* a field was not found; some amount lines were not understood; the layout could not be
+  read; the AI read something that is not on the page; a scan fails any check other than duplicate.
+- *It may not be payable:* credit note, pro forma, quote, statement, order confirmation, cancelled or draft; shows
+  a deposit or payment already made; holds more than one invoice; dated over a year ago or in the future.
+- *It does not quite fit:* another currency or a second PO is mentioned; the goods do not look like the PO; the
+  vendor matched by tax ID but not by name; the cited PO does not exist; PO was implied; document is a scan;
+  quantity x price differs from the line amount; same vendor, amount and date as an earlier invoice.
+- *Policy:* overage between the tolerance (2% and $150) and 5%; amount above the $25,000 auto-approval limit.
+
+Approving a doubtful document needs a written reason, kept in the audit trail. A scan or an implied PO is a
+one-click confirmation.
 
 **Auto-approve** otherwise. A person's approval re-checks the PO balance before paying.
 
@@ -36,8 +46,9 @@ so no model takes part in the decision.
 - Bank account details are not verified.
 
 ## Known limits, and what I would build next
-- The rule-based parser is tuned to tabular invoices. Layouts it cannot read go to a person; partly read ones may still be rejected;
-  a Gemini key handles far more layouts. Next: per-field confidence.
+- The rule-based parser is tuned to tabular invoices. It holds some good invoices it cannot fully read (unusual column order, label
+  rows above value rows). Next: let the reviewer correct a field and re-run the rules.
+- Amounts written in words are not compared with the figures.
 - State is a JSON file behind an in-process lock (one server only) and resets on redeploy. Next: Postgres.
 - No login: anyone with the link can approve, change policy or reset. Next: auth and roles.
 - No email intake or ERP sync yet.
