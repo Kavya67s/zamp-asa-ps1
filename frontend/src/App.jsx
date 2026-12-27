@@ -29,7 +29,7 @@ const PIPELINE_STAGE_NAMES = [
   'Ingestion & Document Profiling',
   'Structured Field Extraction',
   'Vendor & PO Matching',
-  'Validation & Policy Engine',
+  'Safety Checks',
   'Decision & Audit Output',
 ];
 
@@ -233,6 +233,7 @@ export default function App() {
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [error, setError] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
+  const [reviewNote, setReviewNote] = useState('');
 
   const fileInputRef = useRef(null);
 
@@ -383,15 +384,18 @@ export default function App() {
   };
 
   const handleResolve = async (runId, action) => {
+    const note = reviewNote.trim();
     const res = await fetch(`/api/runs/${runId}/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action }),
+      body: JSON.stringify({ action, note }),
     });
     if (res.ok) {
       const data = await res.json();
       setError('');
+      setReviewNote('');
       setCurrentRun(data.run);
+      setLiveStages(data.run.stages || []);
       await fetchAll();
     } else {
       setError((await res.json().catch(() => ({}))).detail || 'Could not resolve this run');
@@ -514,6 +518,7 @@ export default function App() {
 
             <button
               onClick={handleReset}
+              disabled={isRunning}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 transition cursor-pointer"
               title="Reset demo state & PO balances"
             >
@@ -721,7 +726,7 @@ export default function App() {
                         </div>
                         <p className="text-xs text-slate-500">
                           {isRunning
-                            ? `Executing stage ${liveStages.length + 1} of 5...`
+                            ? `Executing stage ${Math.min(liveStages.length + 1, 5)} of 5...`
                             : liveStages.length
                               ? `Completed ${liveStages.length} pipeline stage(s)`
                               : 'Earlier payment on record, loaded as ledger history'}
@@ -763,13 +768,22 @@ export default function App() {
                           </div>
 
                           {currentRun.decision === 'NEEDS_REVIEW' && (
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <input
+                                value={reviewNote}
+                                onChange={(e) => setReviewNote(e.target.value)}
+                                aria-label="Review note"
+                                placeholder="Note for the audit trail (optional)"
+                                className="px-2.5 py-1.5 w-60 text-xs bg-white border border-slate-300 rounded-lg"
+                              />
+                              {currentRun.total_amount && !currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length && (
                               <button
                                 onClick={() => handleResolve(currentRun.run_id, 'APPROVE')}
                                 className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm cursor-pointer"
                               >
                                 Approve &amp; Pay
                               </button>
+                              )}
                               <button
                                 onClick={() => handleResolve(currentRun.run_id, 'REJECT')}
                                 className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold shadow-sm cursor-pointer"
@@ -820,6 +834,12 @@ export default function App() {
                             </div>
                           </div>
                         </div>
+
+                        {currentRun.summary?.includes('Duplicate invoice') && (
+                          <p className="mt-2 text-xs text-slate-600">
+                            Running a demo scenario twice counts as sending the same invoice twice. Press Reset to start again.
+                          </p>
+                        )}
 
                         {currentRun.po_math && (
                           <div className="mt-3 bg-white/85 rounded-lg p-3 border border-white text-xs text-slate-700">
@@ -994,7 +1014,7 @@ export default function App() {
                 <div className="text-2xl font-bold text-amber-700 mt-1">{stats.review}</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-                <div className="text-xs text-indigo-600 font-medium">Touchless Rate</div>
+                <div className="text-xs text-indigo-600 font-medium">Handled Without A Person</div>
                 <div className="text-2xl font-bold text-indigo-700 mt-1">{stats.touchlessRate}%</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
@@ -1041,7 +1061,7 @@ export default function App() {
                       return (
                         <tr
                           key={r.run_id}
-                          onClick={() => inspectRun(r)}
+                          onClick={() => !isRunning && inspectRun(r)}
                           className="hover:bg-slate-50 cursor-pointer transition"
                         >
                           <td className="px-4 py-3 text-slate-600 whitespace-nowrap">

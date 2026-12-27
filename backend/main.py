@@ -2,6 +2,8 @@ import base64
 import json
 import logging
 import os
+import queue
+import threading
 import shutil
 import time
 from fastapi import FastAPI, HTTPException
@@ -51,7 +53,7 @@ SAMPLE_METADATA = [
     },
     {
         "filename": "INV-2026-1042-RESEND.pdf",
-        "label": "Edge Case 3 · Semantic Duplicate Invoice",
+        "label": "Edge Case 3 · Same Invoice Sent Twice",
         "tag": "EDGE CASE 3",
         "expected": "REJECTED",
         "description": "CloudScale · Re-sent INV-2026-1042 with different filename/hash · Run Happy Path first, then run this!",
@@ -66,23 +68,38 @@ SAMPLE_METADATA = [
 ]
 
 
+def store_pdf(run_id: str, pdf_bytes: bytes) -> None:
+    """Keep the source document so a reviewer can read it before approving."""
+    os.makedirs(UPLOADS_DIR, exist_ok=True)
+    with open(os.path.join(UPLOADS_DIR, f"{run_id}.pdf"), "wb") as f:
+        f.write(pdf_bytes)
+    stored = sorted(os.scandir(UPLOADS_DIR), key=lambda e: e.stat().st_mtime, reverse=True)
+    for old in stored[MAX_STORED_PDFS:]:
+        os.remove(old.path)
+
+
 def sse(filename: str, pdf_bytes: bytes, api_key: str):
-    try:
-        with STATE_LOCK:
-            events = list(process_invoice_stream(filename, pdf_bytes, api_key))
-            # Keep the source document so a reviewer can read it before approving.
-            os.makedirs(UPLOADS_DIR, exist_ok=True)
-            with open(os.path.join(UPLOADS_DIR, f"{events[-1]['data']['run_id']}.pdf"), "wb") as f:
-                f.write(pdf_bytes)
-            stored = sorted((e for e in os.scandir(UPLOADS_DIR)), key=lambda e: e.stat().st_mtime, reverse=True)
-            for old in stored[MAX_STORED_PDFS:]:
-                os.remove(old.path)
-        for evt in events:
-            yield f"data: {json.dumps(evt)}\n\n"
-            time.sleep(0.25)  # reveal stages one by one in the UI
-    except Exception:
-        logging.exception("Pipeline failed for %s", filename)
-        yield f"data: {json.dumps({'event': 'error', 'data': {'message': 'Processing failed. Nothing was approved.'}})}\n\n"
+    """Stream each stage as the worker finishes it. The run completes even if the browser leaves."""
+    events: queue.Queue = queue.Queue()
+
+    def work():
+        try:
+            with STATE_LOCK:
+                for evt in process_invoice_stream(filename, pdf_bytes, api_key):
+                    if evt["event"] == "complete":
+                        store_pdf(evt["data"]["run_id"], pdf_bytes)
+                    events.put(evt)
+        except Exception:
+            logging.exception("Pipeline failed for %s", filename)
+            events.put({"event": "error", "data": {"message": "Processing failed. Nothing was approved."}})
+        finally:
+            events.put(None)
+
+    threading.Thread(target=work, daemon=True).start()
+    while (evt := events.get()) is not None:
+        yield f"data: {json.dumps(evt)}\n\n"
+        if evt["event"] == "stage":
+            time.sleep(0.25)  # deliberate pause so a person can follow each stage
 
 
 class ProcessSampleRequest(BaseModel):
@@ -223,7 +240,7 @@ def resolve_run(run_id: str, req: ResolveRequest):
         if action == "APPROVE":
             failed = [s for s in target.get("stages", []) if s["stage"] == 4 and s["details"].get("blockers")]
             if failed or not target.get("total_amount"):
-                raise HTTPException(status_code=409, detail="This invoice could not be fully read, so it cannot be paid from here. Reject it or re-upload a readable copy.")
+                raise HTTPException(status_code=409, detail="This invoice failed safety checks, so it cannot be paid from here. Reject it or upload a corrected copy.")
             amt = target.get("total_amount") or 0.0
             po = next((p for p in state["purchase_orders"] if p["po_number"] == target.get("po_number")), None)
             if not po:
@@ -240,6 +257,11 @@ def resolve_run(run_id: str, req: ResolveRequest):
             target["decision"] = "REJECTED"
             target["human_resolution"] = {"action": "REJECTED_BY_ANALYST", "note": req.note or "Rejected by AP Analyst"}
 
+        # Keep the trace honest: the final stage now reflects the person's decision.
+        if target.get("stages"):
+            target["stages"][-1]["summary"] = f"Final Decision: {target['decision']} by AP Analyst"
+            target["stages"][-1]["status"] = "passed" if target["decision"] == "APPROVED" else "failed"
+        target["summary"] = f"{target['human_resolution']['note']}. Originally: {target['summary']}"
         save_state(state)
     return {"run": target}
 

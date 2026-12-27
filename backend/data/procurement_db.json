@@ -4,8 +4,7 @@
     "po_tolerance_pct": 2.0,
     "po_tolerance_abs": 150.0,
     "review_band_pct": 5.0,
-    "math_rounding_tolerance": 0.05,
-    "require_explicit_po_for_auto_approve": true
+    "math_rounding_tolerance": 0.05
   },
   "approved_vendors": [
     {

@@ -147,18 +147,62 @@ def sanitize_extraction(ex: dict) -> dict:
 
 def match_vendor(vendors: list, name, tax_id) -> tuple[dict | None, bool]:
     """Exact match on normalised legal name/alias, or on tax ID. Returns (vendor, tax_id_conflict)."""
-    n, t = _norm_name(name), _norm(tax_id)
-    by_tax = next((v for v in vendors if t and t == _norm(v["tax_id"])), None)
+    n, t = _norm_name(name), re.sub(r"\D", "", str(tax_id or ""))
+    by_tax = next((v for v in vendors if t and t == re.sub(r"\D", "", v["tax_id"])), None)
     by_name = next((v for v in vendors if n and n in [_norm_name(x) for x in [v["name"], *v.get("aliases", [])]]), None)
-    conflict = bool(t and by_name and _norm(by_name["tax_id"]) != t)
+    conflict = bool(t and by_name and re.sub(r"\D", "", by_name["tax_id"]) != t)
     return by_name or by_tax, conflict
 
 
-def deterministic_extract(raw_text: str) -> dict:
+def page_rows(page) -> str:
+    """Rebuild visual rows from word positions, so a label and its value share a line
+    even when the PDF stores them as separate columns."""
+    rows: list[list] = []
+    for w in sorted(page.get_text("words"), key=lambda w: (w[1] + w[3]) / 2):
+        mid = (w[1] + w[3]) / 2
+        if rows and abs(mid - rows[-1][0]) <= 3:
+            rows[-1][1].append(w)
+        else:
+            rows.append([mid, [w]])
+    return "\n".join(" ".join(w[4] for w in sorted(words, key=lambda w: w[0])) for _, words in rows)
+
+
+def parse_line_items(rows: str) -> tuple[list, int]:
+    """Items between the table header and the subtotal. Also counts money rows we could not read."""
+    items, unread, in_table = [], 0, False
+    item = re.compile(
+        r"^(.+?)\s+(\d[\d,]*(?:\.\d+)?)(?:\s*(?:ea|pcs?|units?|hrs?))?\s+[$€£₹]?\s*([\d,]+\.\d{2})\s+[$€£₹]?\s*([\d,]+\.\d{2})$",
+        re.IGNORECASE,
+    )
+    for ln in (x.strip() for x in rows.splitlines()):
+        upper = ln.upper()
+        if "DESCRIPTION" in upper and ("AMOUNT" in upper or "TOTAL" in upper):
+            in_table = True
+            continue
+        if not in_table:
+            continue
+        if re.match(r"(sub[ \-]?total|total|tax\b)", ln, re.IGNORECASE):
+            break
+        m = item.match(ln)
+        if m:
+            qty = m.group(2).replace(",", "")
+            items.append({
+                "description": m.group(1),
+                "qty": float(qty) if "." in qty else int(qty),
+                "unit_price": _parse_money(m.group(3)),
+                "amount": _parse_money(m.group(4)),
+            })
+        elif re.search(r"\d\.\d{2}\b", ln):
+            unread += 1
+    return items, unread
+
+
+def deterministic_extract(raw_text: str, rows: str = "") -> dict:
     """
     Layout-aware deterministic parser for structured invoice text (native PDF or OCR output).
     Used when no LLM API key is configured, or as a cross-check fallback.
     """
+    rows = rows or raw_text
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
 
     # Vendor name: typically first non-header line after BILL TO
@@ -174,12 +218,18 @@ def deterministic_extract(raw_text: str) -> dict:
                 vendor_name = ln
                 break
 
-    tax_id_match = re.search(r"Tax ID:\s*([A-Z0-9\-]+)", raw_text, re.IGNORECASE)
-    value = r"([A-Z]{0,6}[ ]?[A-Z0-9_/\-]*\d[A-Z0-9_/\-]*|\[MISSING\])"
+    if vendor_name:
+        vendor_name = re.split(r"\s+(?=(?:Invoice|Tax ID|Date|Due Date|PO|Reference|Currency)\b)", vendor_name)[0].strip()
+
+    tax_id_match = re.search(
+        r"\b(?:Tax ID|EIN|VAT|GSTIN)(?:[ \t]*(?:Reg(?:istration)?\.?|No\.?|Number|#))*[ \t]*:?[ \t]*((?=[A-Z0-9\-]*\d{2})[A-Z0-9\-]{7,})",
+        raw_text, re.IGNORECASE,
+    )
+    value = r"((?:[A-Z]{1,6}[ ])?[A-Z0-9_/\-]*\d[A-Z0-9_/\-]*(?:[ ]\d+\b)*|\[MISSING\])"
     inv_num_match = re.search(r"\b(?:Invoice|Inv)\b\.?[ \t]*(?:#|No\b\.?|Number|ID\b)\s*:?\s*" + value, raw_text, re.IGNORECASE)
     if not inv_num_match:
         inv_num_match = re.search(r"\bInvoice[ \t]+([A-Z0-9_/\-]*\d[A-Z0-9_/\-]{2,})", raw_text, re.IGNORECASE)
-    inv_date_match = re.search(r"(?:Invoice Date|^Date)\s*:\s*([^\n\r]+)", raw_text, re.IGNORECASE | re.MULTILINE)
+    inv_date_match = re.search(r"(?:Invoice Date|Date of Issue|Issue Date|^Date)\s*:\s*([^\n\r]+)", raw_text, re.IGNORECASE | re.MULTILINE)
     due_date_match = re.search(r"Due Date:\s*([^\n\r]+)", raw_text, re.IGNORECASE)
     po_match = re.search(r"(?:PO Reference|PO\s*#):\s*(PO-\d{4}-\d+)", raw_text, re.IGNORECASE)
     if not po_match:
@@ -193,51 +243,14 @@ def deterministic_extract(raw_text: str) -> dict:
             return None
         return val
 
-    # Line items: look for lines between DESCRIPTION/AMOUNT header and Subtotal
-    line_items = []
-    # Match patterns like: Description \n qty \n $unit \n $amount OR single-line
-    money_lines = re.finditer(
-        r"([^\n$]+?)\s+(\d+)\s+(\$[\d,]+\.\d{2})\s+(\$[\d,]+\.\d{2})",
-        " ".join(lines),
-    )
-    # Better: parse block between AMOUNT and Subtotal
-    in_table = False
-    buffer = []
-    for ln in lines:
-        if ln.upper() == "AMOUNT":
-            in_table = True
-            continue
-        if in_table and ln.lower().startswith("subtotal:"):
-            break
-        if in_table:
-            if ln.upper() in ("DESCRIPTION", "QTY", "UNIT PRICE"):
-                continue
-            buffer.append(ln)
-
-    # Group buffer into chunks of 4: [desc, qty, unit_price, amount]
-    idx = 0
-    while idx + 3 < len(buffer):
-        desc = buffer[idx]
-        qty_s = buffer[idx + 1]
-        unit_s = buffer[idx + 2]
-        amt_s = buffer[idx + 3]
-        if re.fullmatch(r"\d[\d,]*(\.\d+)?", qty_s) and "$" in unit_s and "$" in amt_s:
-            line_items.append({
-                "description": desc,
-                "qty": float(qty_s.replace(",", "")) if "." in qty_s else int(qty_s.replace(",", "")),
-                "unit_price": _parse_money(unit_s),
-                "amount": _parse_money(amt_s),
-            })
-            idx += 4
-        else:
-            idx += 1
+    line_items, unread_rows = parse_line_items(rows)
 
     def money_after(label: str) -> tuple[float | None, str]:
         """Amount following a label, plus whatever sat between them (currency code or symbol)."""
         m = re.search(
-            rf"(?:{label})(?:[ \t]*\([A-Z]{{3}}\))?[ \t]*:?\s*(-)?[ \t]*((?:USD|EUR|GBP|INR|Rs\.?)?[ \t]*[$€£₹]?)[ \t]*(-)?"
-            r"(\d[\d,]*\.\d{2}|(?<=[$€£₹])\d[\d,]*)",
-            raw_text,
+            rf"(?:{label})(?:[ \t]*\([A-Z]{{3}}\))?[ \t]*:?[ \t]*(-)?[ \t]*((?:USD|EUR|GBP|INR|Rs\.?)?[ \t]*[$€£₹]?)[ \t]*(-)?"
+            r"(\d[\d,]*\.\d{2}(?![\d,.])|(?<=[$€£₹])\d[\d,]*(?![\d,.]))",
+            rows,
             re.IGNORECASE | re.MULTILINE,
         )
         if not m:
@@ -248,7 +261,8 @@ def deterministic_extract(raw_text: str) -> dict:
     subtotal, _ = money_after(r"Sub[ \-]?total")
     total, total_marker = None, ""
     # Most specific label first; a bare "Total" only counts at the start of a line.
-    for label in (r"Total Due", r"Amount Due", r"Grand Total", r"Invoice Total", r"Balance Due", r"^Total"):
+    for label in (r"Total Due", r"Amount Due", r"Grand Total", r"Invoice Total", r"Total Amount", r"Total Payable",
+                  r"Net Payable", r"Amount Payable", r"Total \((?:incl|inc)[^)\n]*\)", r"Balance Due", r"^Total"):
         total, total_marker = money_after(label)
         if total is not None:
             break
@@ -256,7 +270,7 @@ def deterministic_extract(raw_text: str) -> dict:
     adjustments = 0.0
     for m in re.finditer(
         r"^[ \t]*(Discount|Shipping|Freight|Handling|Delivery)\b[^:\n]*:[ \t]*(-)?[ \t]*[$€£₹]?[ \t]*(-)?([\d,]+\.\d{2})[ \t]*$",
-        raw_text,
+        rows,
         re.IGNORECASE | re.MULTILINE,
     ):
         amount = _parse_money(m.group(4)) or 0.0
@@ -274,7 +288,7 @@ def deterministic_extract(raw_text: str) -> dict:
         # Any common label (Tax, VAT, GST, Sales Tax...), and several lines add up (e.g. CGST + SGST).
         found = re.findall(
             r"^[ \t]*(?:Sales[ \t]+)?(?:Tax|VAT|GST|CGST|SGST|IGST|HST)\b[^:\n$€£]*:?\s*[$€£]?[ \t]*([\d,]+\.\d{2})[ \t]*$",
-            raw_text,
+            rows,
             re.IGNORECASE | re.MULTILINE,
         )
         tax_amount = round(sum(_parse_money(x) or 0.0 for x in found), 2)
@@ -289,6 +303,7 @@ def deterministic_extract(raw_text: str) -> dict:
         "po_reference": clean_field(po_match),
         "currency": currency,
         "line_items": line_items,
+        "unread_rows": unread_rows,
         "subtotal": subtotal,
         "adjustments": round(adjustments, 2),
         "tax_amount": tax_amount,
@@ -379,11 +394,13 @@ def process_invoice_stream(
     doc_type = "native_pdf"
     ocr_engine_used = None
 
-    if len(raw_text) < 25 and image_count > 0:
+    rows = "\n".join(page_rows(page) for page in doc)
+    # A page picture with only a stamp or footer of text is still a scan.
+    if image_count > 0 and len(raw_text) < 200 and not re.search(r"\d\.\d{2}", raw_text):
         doc_type = "scanned_pdf"
         pix = render(doc[0], 160)
         png_bytes = pix.tobytes("png")
-        if not gemini_api_key:
+        if True:  # local OCR also serves as the fallback if the AI call fails
             ocr_pages = []
             detected_engine = None
             for pg in doc:
@@ -394,6 +411,7 @@ def process_invoice_stream(
                     detected_engine = eng_name
             if ocr_pages:
                 raw_text = "\n".join(ocr_pages)
+                rows = raw_text
                 ocr_engine_used = detected_engine or "Local OCR"
             else:
                 ocr_engine_used = "Raster Image (Vision Required)"
@@ -429,15 +447,17 @@ def process_invoice_stream(
     extracted = None
 
     if gemini_api_key:
-        llm_res = call_gemini_extract(raw_text, png_bytes, gemini_api_key)
+        llm_res = call_gemini_extract("" if doc_type == "scanned_pdf" else raw_text, png_bytes, gemini_api_key)
         if llm_res:
             extracted = sanitize_extraction(llm_res)
             extraction_method = "Gemini 2.5 Flash (Structured JSON)"
 
     if not extracted:
-        extracted = deterministic_extract(raw_text)
+        extracted = deterministic_extract(raw_text, rows)
         if doc_type == "scanned_pdf" and ocr_engine_used:
             extraction_method = f"{ocr_engine_used} + Layout Parser"
+        if gemini_api_key:
+            extraction_method += " (AI unavailable, used local reader)"
 
     missing_critical = []
     for req_field in ("invoice_number", "invoice_date", "total_amount", "vendor_name"):
@@ -590,6 +610,36 @@ def process_invoice_stream(
             warnings.append(f"AI read a value that is not printed on the invoice: {', '.join(unseen)}")
             checks.append({"rule": "AI Read Verification", "status": "WARN", "detail": "; ".join(unseen)})
 
+    def doubt(rule: str, message: str):
+        warnings.append(message)
+        checks.append({"rule": rule, "status": "WARN", "detail": message})
+
+    if extracted.get("unread_rows"):
+        doubt("Unread Lines", f"{extracted['unread_rows']} line(s) with amounts could not be read")
+    kind = re.search(r"^\W*(CREDIT NOTE|CREDIT MEMO|PRO[ \-]?FORMA|STATEMENT OF ACCOUNT|QUOTATION|QUOTE|ESTIMATE)\b", rows, re.IGNORECASE | re.MULTILINE)
+    if kind:
+        doubt("Document Type", f"This looks like a {kind.group(1).lower()}, not a payable invoice")
+    paid = re.search(r"(?:Balance Due\s*:?\s*[$€£₹]?\s*0\.00|Amount Paid\s*:?\s*[$€£₹]?\s*[1-9])", rows, re.IGNORECASE)
+    if paid:
+        doubt("Already Paid", "The document shows a payment already made or nothing left to pay")
+    po_currency = matched_po.get("currency", "USD") if matched_po else "USD"
+    other = sorted({c for c in re.findall(r"\b(USD|EUR|GBP|INR|CAD|AUD|NZD|SGD|HKD|JPY|CNY|CHF|AED)\b", rows)} - {po_currency})
+    if other:
+        doubt("Currency Mention", f"The document mentions {', '.join(other)} but the PO is in {po_currency}")
+    if re.search(r"\d\.\d{3},\d{2}\b", rows):
+        doubt("Number Format", "Amounts use a European number format that we do not read")
+    cited = sorted({c.upper() for c in re.findall(r"\bPO-\d{4}-\d+\b", rows, re.IGNORECASE)})
+    if len(cited) > 1:
+        doubt("Multiple POs", f"More than one PO is cited: {', '.join(cited)}")
+    if extraction_method.startswith("Gemini") and len(raw_text) >= 25:
+        local = deterministic_extract(raw_text, rows)
+        if local.get("total_amount") is not None and local["total_amount"] != extracted.get("total_amount"):
+            doubt("AI Cross-Check", f"AI read a total of {extracted.get('total_amount')}, the local reader read {local['total_amount']}")
+        page = _norm(raw_text)
+        absent = [x for x in (extracted.get("vendor_name"), extracted.get("po_reference")) if x and _norm(x) not in page]
+        if absent:
+            doubt("AI Cross-Check", f"AI returned text that is not on the page: {', '.join(absent)}")
+
     # Check 2: Duplicate Detection (File hash OR Semantic Vendor+Invoice#)
     dup_run = None
     inv_num = extracted.get("invoice_number")
@@ -604,7 +654,8 @@ def process_invoice_stream(
             break
 
     if dup_run:
-        blockers.append(f"Duplicate invoice '{inv_num}' already processed in {dup_run['run_id']}")
+        state_word = "already received (awaiting review)" if dup_run["decision"] == "NEEDS_REVIEW" else "already processed"
+        blockers.append(f"Duplicate invoice '{inv_num}' {state_word} in {dup_run['run_id']}")
         checks.append({"rule": "Duplicate Detection", "status": "FAIL", "detail": f"Matches {dup_run['run_id']} ({dup_run['decision']})"})
     else:
         checks.append({"rule": "Duplicate Detection", "status": "PASS", "detail": "No prior matching invoice found"})
@@ -728,7 +779,7 @@ def process_invoice_stream(
     d4 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
         4,
-        "Validation & Policy Engine",
+        "Safety Checks",
         "failed" if blockers else ("warning" if warnings else "passed"),
         d4,
         {"checks": checks, "blockers": blockers, "warnings": warnings},
@@ -741,10 +792,21 @@ def process_invoice_stream(
     t0 = time.perf_counter()
     # No total and no line items means we failed to read it; don't blame the vendor.
     unreadable = extracted.get("total_amount") is None and not extracted.get("line_items")
+    # Reject only what the document itself gets wrong. A field we could not find (and that is
+    # not printed as missing), or anything doubtful on a scan, goes to a person.
+    misread = bool(missing_critical) and "MISSING" not in raw_text.upper()
+    uncertain = not dup_run and bool(blockers) and (doc_type == "scanned_pdf" or (
+        misread and all(b.startswith(("Missing mandatory", "Line-item math", "Total does not")) for b in blockers)
+    ))
     if unreadable:
         decision = "NEEDS_REVIEW"
         action = "Key in or check this invoice by hand. No email has been drafted to the vendor."
         reasoning = "Routed for review: we could not read an amount or line items from this document's layout."
+        vendor_email_draft = None
+    elif uncertain:
+        decision = "NEEDS_REVIEW"
+        action = "Check by hand. No email has been drafted to the vendor."
+        reasoning = "Routed for review, because we may have misread it: " + "; ".join(blockers) + "."
         vendor_email_draft = None
     elif blockers:
         decision = "REJECTED"
@@ -755,7 +817,7 @@ def process_invoice_stream(
                 f"Subject: Duplicate Invoice Notice — {inv_num} ({filename})\n\n"
                 f"Hi {matched_vendor['name'] if matched_vendor else 'Billing Team'},\n\n"
                 f"We received {filename} for Invoice {inv_num} ({f'${inv_total:,.2f}' if inv_total else ''}). "
-                f"Our records show this invoice was already processed under {dup_run['run_id']} ({dup_run['decision']}).\n\n"
+                f"Our records show we already have this invoice under {dup_run['run_id']} ({dup_run['decision']}).\n\n"
                 f"No action is needed if this was a reminder copy; if this represents a separate charge, please issue a new invoice number.\n\n"
                 f"Best regards,\nZamp Accounts Payable"
             )

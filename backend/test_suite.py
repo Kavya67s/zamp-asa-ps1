@@ -235,6 +235,51 @@ def main():
     finally:
         engine.call_gemini_extract = real_model
 
+    # Found by independent review: each of these was once paid or wrongly rejected.
+    head = ["Invoice #: Z-1", "Invoice Date: 2026-12-27", "PO Reference: PO-2026-0930"]
+    goods = [("UPS", "1", "$2,000.00", "$2,000.00")]
+
+    def doc(total="$2,000.00", items=goods, vendor=(), meta=(), extra=()):
+        return make_pdf_bytes(["VoltEdge Supplies Ltd.", *vendor], head + list(meta), items,
+                              ["Subtotal: $2,000.00", *extra, f"Total Due: {total}"])
+
+    for label, pdf, expected in (
+        ("european number", doc("$2.000,00", [("UPS", "1", "$2.000,00", "$2.000,00")]), "NEEDS_REVIEW"),
+        ("CAD total", doc("$2,000.00 CAD"), "NEEDS_REVIEW"),
+        ("credit note", doc(meta=["CREDIT NOTE"]), "NEEDS_REVIEW"),
+        ("pro forma", doc(meta=["PRO FORMA INVOICE"]), "NEEDS_REVIEW"),
+        ("already paid", doc(extra=("Amount Paid: $2,000.00", "Balance Due: $0.00")), "NEEDS_REVIEW"),
+        ("two POs", doc(meta=["Also PO-2026-0881"]), "NEEDS_REVIEW"),
+        ("impostor EIN", doc(vendor=["EIN: 99-9999999"]), "REJECTED"),
+        ("real tax id format", doc(vendor=["Tax ID: 33-7194022"]), "AUTO_APPROVED"),
+        ("unknown total label", make_pdf_bytes(["VoltEdge Supplies Ltd."], head, goods, ["Sum to settle $2,000.00"]), "NEEDS_REVIEW"),
+        ("rows without $", doc(items=[("Cable", "1", "900.00", "900.00"), ("Plug", "1", "100.00", "100.00")]), "REJECTED"),
+    ):
+        engine.reset_state()
+        got = run_pipeline("t.pdf", pdf)["decision"]
+        assert got == expected, f"{label}: {got}"
+
+    engine.reset_state()
+    spaced = run_pipeline("t.pdf", make_pdf_bytes(["VoltEdge Supplies Ltd."], ["Invoice #: INV 2026 1043", *head[1:]], goods, ["Total Due: $2,000.00"]))
+    assert spaced["invoice_number"] == "INV 2026 1043", spaced["invoice_number"]
+
+    columns = pymupdf.open()
+    page = columns.new_page()
+    for i, line in enumerate(["VoltEdge Supplies Ltd.", *head]):
+        page.insert_text((40, 60 + 15 * i), line)
+    for i, (label, value) in enumerate([("Subtotal", "$1,900.00"), ("Tax (10%)", "$190.00"), ("Total", "$2,090.00")]):
+        page.insert_text((350, 300 + 18 * i), label)
+    for i, value in enumerate(["$1,900.00", "$190.00", "$2,090.00"]):
+        page.insert_text((500, 300 + 18 * i), value)
+    engine.reset_state()
+    assert run_pipeline("t.pdf", columns.tobytes())["total_amount"] == 2090.0, "two-column totals"
+
+    engine.reset_state()
+    with open(os.path.join(SAMPLES_DIR, "INV-SCAN-774.pdf"), "rb") as f:
+        scan = run_pipeline("s.pdf", f.read())
+    assert scan["extracted"]["vendor_name"] == "Meridian Design Studio", scan["extracted"]["vendor_name"]
+    assert len(scan["extracted"]["line_items"]) == 1, "scan line item"
+
     engine.reset_state()
     print("ALL 8 SCENARIOS + PAYMENT-CONTROL TESTS PASSED!")
 

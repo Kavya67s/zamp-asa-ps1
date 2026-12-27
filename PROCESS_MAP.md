@@ -10,7 +10,7 @@ PDF → 1 Profile → 2 Extract → 3 Match → 4 Check → 5 Decide → AUTO_AP
 | 2 Extraction | Rule-based layout parser, or Gemini 2.5 Flash when a key is supplied. Model output is type-checked |
 | 3 Matching | Approved vendor (exact name/alias or tax ID). PO cited on the invoice, else implied from vendor + line items |
 | 4 Policy | Deterministic rules below |
-| 5 Decision | Outcome, plain-English reason, vendor email draft on rejection, audit JSON |
+| 5 Decision | Outcome, plain-English reason, vendor email draft when the system rejects, audit JSON |
 
 ## Decision rules
 
@@ -19,7 +19,9 @@ vendor record; no matching PO; PO belongs to another vendor; currency differs fr
 negative; duplicate (same file, or same vendor + invoice number ignoring punctuation); line items do not add up;
 overage above the review band (5%).
 
-**Send to a person** if any of: the AI read a total or invoice number that is not printed on the page; the vendor matched by tax ID but not by name; the cited PO does not exist; the total cannot be checked; quantity x price differs from the line amount; the invoice date is unreadable or in the future; the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
+**Send to a person** if any of: a field could not be found (and is not printed as missing); a scan fails any
+check other than duplicate; some amount lines could not be read; the page is a credit note, pro forma, quote or
+statement, or shows it is already paid; another currency is mentioned; more than one PO is cited; the AI read a total or invoice number that is not printed on the page; the vendor matched by tax ID but not by name; the cited PO does not exist but the line items fit another of that vendor's POs; the total cannot be checked; quantity x price differs from the line amount; the invoice date is unreadable or in the future; the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
 (2% and $150) and 5%; amount is above the $25,000 auto-approval limit.
 
 **Auto-approve** otherwise. A person's approval re-checks the PO balance before paying.
