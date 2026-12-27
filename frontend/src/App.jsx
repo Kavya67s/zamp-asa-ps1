@@ -232,6 +232,7 @@ export default function App() {
   const [rawJsonStages, setRawJsonStages] = useState({});
   const [copiedEmail, setCopiedEmail] = useState(false);
   const [error, setError] = useState('');
+  const [statusFilter, setStatusFilter] = useState('ALL');
 
   const fileInputRef = useRef(null);
 
@@ -404,14 +405,18 @@ export default function App() {
     setActiveTab('live');
   };
 
+  // The seeded prior installment is ledger history, not something this process decided.
+  const processed = runs.filter((r) => !r.run_id.startsWith('RUN-SEED'));
+  const visibleRuns = statusFilter === 'ALL' ? runs : runs.filter((r) => r.decision === statusFilter);
+
   const stats = {
-    total: runs.length,
-    autoApproved: runs.filter((r) => r.decision === 'AUTO_APPROVED').length,
-    analystApproved: runs.filter((r) => r.decision === 'APPROVED').length,
-    review: runs.filter((r) => r.decision === 'NEEDS_REVIEW').length,
-    rejected: runs.filter((r) => r.decision === 'REJECTED').length,
-    touchlessRate: runs.length
-      ? Math.round((runs.filter((r) => r.decision === 'AUTO_APPROVED').length / runs.length) * 100)
+    total: processed.length,
+    autoApproved: processed.filter((r) => r.decision === 'AUTO_APPROVED').length,
+    analystApproved: processed.filter((r) => r.decision === 'APPROVED').length,
+    review: processed.filter((r) => r.decision === 'NEEDS_REVIEW').length,
+    rejected: processed.filter((r) => r.decision === 'REJECTED').length,
+    touchlessRate: processed.length
+      ? Math.round((processed.filter((r) => r.decision === 'AUTO_APPROVED').length / processed.length) * 100)
       : 0,
     blockedValue: runs
       .filter((r) => r.decision === 'REJECTED' && r.total_amount)
@@ -712,7 +717,9 @@ export default function App() {
                         <p className="text-xs text-slate-500">
                           {isRunning
                             ? `Executing stage ${liveStages.length + 1} of 5...`
-                            : `Completed ${liveStages.length} pipeline stage(s)`}
+                            : liveStages.length
+                              ? `Completed ${liveStages.length} pipeline stage(s)`
+                              : 'Earlier payment on record, loaded as ledger history'}
                         </p>
                       </div>
                     </div>
@@ -765,6 +772,17 @@ export default function App() {
                                 Reject
                               </button>
                             </div>
+                          )}
+                          {!currentRun.run_id.startsWith('RUN-SEED') && (
+                            <a
+                              href={`/api/runs/${currentRun.run_id}/pdf`}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/90 hover:bg-white border border-slate-200 text-slate-700 text-xs font-medium"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              View invoice
+                            </a>
                           )}
                           <button
                             onClick={() => downloadAuditJson(currentRun)}
@@ -975,7 +993,7 @@ export default function App() {
                 <div className="text-2xl font-bold text-indigo-700 mt-1">{stats.touchlessRate}%</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-                <div className="text-xs text-rose-600 font-medium">Risk Blocked</div>
+                <div className="text-xs text-rose-600 font-medium">Held From Payment</div>
                 <div className="text-xl font-bold text-rose-700 mt-1">{formatCurrency(stats.blockedValue)}</div>
               </div>
             </div>
@@ -983,12 +1001,26 @@ export default function App() {
             <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
               <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-900">Invoice Processing History</h2>
-                <span className="text-xs text-slate-500">Click any row to inspect full stage trace</span>
+                <div className="flex flex-wrap gap-1.5">
+                  {['ALL', 'NEEDS_REVIEW', 'AUTO_APPROVED', 'APPROVED', 'REJECTED'].map((key) => (
+                    <button
+                      key={key}
+                      onClick={() => setStatusFilter(key)}
+                      aria-pressed={statusFilter === key}
+                      className={`text-[11px] font-medium px-2.5 py-1 rounded-full border cursor-pointer ${
+                        statusFilter === key ? 'bg-slate-900 text-white border-slate-900' : 'bg-white text-slate-600 border-slate-200'
+                      }`}
+                    >
+                      {key === 'ALL' ? 'All' : DECISION_STYLES[key].label}
+                    </button>
+                  ))}
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse">
                   <thead>
                     <tr className="bg-slate-50 border-b border-slate-200 text-[11px] uppercase text-slate-500 font-semibold">
+                      <th className="px-4 py-2.5">Processed</th>
                       <th className="px-4 py-2.5">Run ID</th>
                       <th className="px-4 py-2.5">File</th>
                       <th className="px-4 py-2.5">Vendor</th>
@@ -999,7 +1031,7 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
-                    {runs.map((r) => {
+                    {visibleRuns.map((r) => {
                       const st = DECISION_STYLES[r.decision] || DECISION_STYLES.NEEDS_REVIEW;
                       return (
                         <tr
@@ -1007,6 +1039,9 @@ export default function App() {
                           onClick={() => inspectRun(r)}
                           className="hover:bg-slate-50 cursor-pointer transition"
                         >
+                          <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
+                            {new Date(r.processed_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
+                          </td>
                           <td className="px-4 py-3 font-mono text-slate-600">{r.run_id}</td>
                           <td className="px-4 py-3 font-medium text-slate-900">{r.filename}</td>
                           <td className="px-4 py-3 text-slate-700">{r.vendor_name}</td>

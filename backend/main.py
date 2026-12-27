@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+import shutil
 import time
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -21,6 +22,7 @@ app.add_middleware(
 )
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
+UPLOADS_DIR = os.path.join(os.path.dirname(__file__), "data", "uploads")
 
 SAMPLES_DIR = os.path.join(os.path.dirname(__file__), "sample_invoices")
 
@@ -67,6 +69,10 @@ def sse(filename: str, pdf_bytes: bytes, api_key: str):
     try:
         with STATE_LOCK:
             events = list(process_invoice_stream(filename, pdf_bytes, api_key))
+            # Keep the source document so a reviewer can read it before approving.
+            os.makedirs(UPLOADS_DIR, exist_ok=True)
+            with open(os.path.join(UPLOADS_DIR, f"{events[-1]['data']['run_id']}.pdf"), "wb") as f:
+                f.write(pdf_bytes)
         for evt in events:
             yield f"data: {json.dumps(evt)}\n\n"
             time.sleep(0.25)  # reveal stages one by one in the UI
@@ -130,6 +136,7 @@ def get_procurement():
 def reset_procurement():
     with STATE_LOCK:
         state = reset_state()
+        shutil.rmtree(UPLOADS_DIR, ignore_errors=True)
         return {"status": "reset", "runs_count": len(state["runs"])}
 
 
@@ -178,6 +185,22 @@ def process_upload_stream(req: ProcessUploadRequest):
     api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
 
     return StreamingResponse(sse(req.filename, pdf_bytes, api_key), media_type="text/event-stream")
+
+
+@app.get("/api/runs/{run_id}/pdf")
+def get_run_pdf(run_id: str):
+    # Only IDs we have recorded are turned into file paths.
+    known = any(r["run_id"] == run_id for r in load_state()["runs"])
+    path = os.path.join(UPLOADS_DIR, f"{run_id}.pdf")
+    if not known or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="No stored document for this run")
+    return FileResponse(
+        path,
+        media_type="application/pdf",
+        filename=f"{run_id}.pdf",
+        content_disposition_type="inline",
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
 
 
 @app.post("/api/runs/{run_id}/resolve")

@@ -574,7 +574,7 @@ def process_invoice_stream(
                 "detail": f"Invoice ${inv_total:,.2f} within remaining PO balance ${remaining_po_balance:,.2f}",
             })
         elif variance_pct <= policy["po_tolerance_pct"] and variance <= policy["po_tolerance_abs"]:
-            warnings.append(f"Minor PO overage of ${variance:,.2f} ({variance_pct}%) within {policy['po_tolerance_pct']}% / ${policy['po_tolerance_abs']} tolerance policy")
+            warnings.append(f"Minor PO overage of ${variance:,.2f} ({variance_pct}%) within {policy['po_tolerance_pct']:g}% / ${policy['po_tolerance_abs']:,.2f} tolerance policy")
             checks.append({
                 "rule": "PO Balance & Tolerance",
                 "status": "PASS (TOLERANCE)",
