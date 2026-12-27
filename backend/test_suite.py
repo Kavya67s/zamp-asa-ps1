@@ -263,6 +263,10 @@ def main():
     spaced = run_pipeline("t.pdf", make_pdf_bytes(["VoltEdge Supplies Ltd."], ["Invoice #: INV 2026 1043", *head[1:]], goods, ["Total Due: $2,000.00"]))
     assert spaced["invoice_number"] == "INV 2026 1043", spaced["invoice_number"]
 
+    engine.reset_state()
+    beside = make_pdf_bytes(["VoltEdge Supplies Ltd."], ["CREDIT NOTE", *head], goods, ["Total Due: $2,000.00"])
+    assert run_pipeline("t.pdf", beside)["decision"] == "NEEDS_REVIEW", "title sharing a row with the vendor"
+
     columns = pymupdf.open()
     page = columns.new_page()
     for i, line in enumerate(["VoltEdge Supplies Ltd.", *head]):

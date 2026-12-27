@@ -616,7 +616,7 @@ def process_invoice_stream(
 
     if extracted.get("unread_rows"):
         doubt("Unread Lines", f"{extracted['unread_rows']} line(s) with amounts could not be read")
-    kind = re.search(r"^\W*(CREDIT NOTE|CREDIT MEMO|PRO[ \-]?FORMA|STATEMENT OF ACCOUNT|QUOTATION|QUOTE|ESTIMATE)\b", rows, re.IGNORECASE | re.MULTILINE)
+    kind = re.search(r"^\W*(CREDIT NOTE|CREDIT MEMO|PRO[ \-]?FORMA|STATEMENT OF ACCOUNT|QUOTATION|QUOTE|ESTIMATE)\b", f"{raw_text}\n{rows}", re.IGNORECASE | re.MULTILINE)
     if kind:
         doubt("Document Type", f"This looks like a {kind.group(1).lower()}, not a payable invoice")
     paid = re.search(r"(?:Balance Due\s*:?\s*[$€£₹]?\s*0\.00|Amount Paid\s*:?\s*[$€£₹]?\s*[1-9])", rows, re.IGNORECASE)
