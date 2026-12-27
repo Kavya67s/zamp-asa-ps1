@@ -147,6 +147,7 @@ def call_gemini_extract(
         '  "line_items": [{"description": string, "qty": number, "unit_price": number, "amount": number}],\n'
         '  "subtotal": number or null,\n'
         '  "tax_amount": number or null,\n'
+        '  "adjustments": number (shipping and fees positive, discounts negative, else 0),\n'
         '  "tax_mode": "separated" | "embedded" | "none",\n'
         '  "total_amount": number or null\n'
         "}\n"

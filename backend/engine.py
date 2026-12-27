@@ -111,10 +111,23 @@ def parse_invoice_date(val) -> date | None:
     return None
 
 
+def normalize_currency(val) -> str:
+    text = str(val or "").strip().upper().rstrip(".")
+    return {"": "USD", "$": "USD", "US$": "USD", "€": "EUR", "£": "GBP", "₹": "INR", "RS": "INR"}.get(
+        text, text.rstrip(" $€£₹") or "USD"
+    )
+
+
+def amount_in_text(amount: float, text: str) -> bool:
+    flat = text.replace(",", "")
+    forms = [f"{amount:.2f}"] + ([f"{int(amount)}"] if float(amount).is_integer() else [])
+    return any(re.search(rf"(?<![\d.]){re.escape(f)}(?!\d|\.\d)", flat) for f in forms)
+
+
 def sanitize_extraction(ex: dict) -> dict:
     """LLM output is untrusted: force numbers to be numbers and text to be text."""
     out = dict(ex)
-    for k in ("subtotal", "tax_amount", "total_amount"):
+    for k in ("subtotal", "tax_amount", "total_amount", "adjustments"):
         out[k] = _to_number(out.get(k))
     for k in ("vendor_name", "vendor_tax_id", "invoice_number", "invoice_date", "due_date", "po_reference", "currency"):
         out[k] = str(out[k]).strip() if out.get(k) else None
@@ -162,9 +175,10 @@ def deterministic_extract(raw_text: str) -> dict:
                 break
 
     tax_id_match = re.search(r"Tax ID:\s*([A-Z0-9\-]+)", raw_text, re.IGNORECASE)
-    inv_num_match = re.search(r"Invoice\s*(?:#\s*:|No\.?\s*:?|Number\s*:?)\s*([^\n\r]+)", raw_text, re.IGNORECASE)
+    value = r"([A-Z]{0,6}[ ]?[A-Z0-9_/\-]*\d[A-Z0-9_/\-]*|\[MISSING\])"
+    inv_num_match = re.search(r"\b(?:Invoice|Inv)\b\.?[ \t]*(?:#|No\b\.?|Number|ID\b)\s*:?\s*" + value, raw_text, re.IGNORECASE)
     if not inv_num_match:
-        inv_num_match = re.search(r"\bInvoice\s+(?!Date\b)([A-Z0-9\-]{4,})\b", raw_text, re.IGNORECASE)
+        inv_num_match = re.search(r"\bInvoice[ \t]+([A-Z0-9_/\-]*\d[A-Z0-9_/\-]{2,})", raw_text, re.IGNORECASE)
     inv_date_match = re.search(r"(?:Invoice Date|^Date)\s*:\s*([^\n\r]+)", raw_text, re.IGNORECASE | re.MULTILINE)
     due_date_match = re.search(r"Due Date:\s*([^\n\r]+)", raw_text, re.IGNORECASE)
     po_match = re.search(r"(?:PO Reference|PO\s*#):\s*(PO-\d{4}-\d+)", raw_text, re.IGNORECASE)
@@ -218,11 +232,38 @@ def deterministic_extract(raw_text: str) -> dict:
         else:
             idx += 1
 
-    subtotal_m = re.search(r"Subtotal:\s*(\$?[\d,]+\.\d{2})", raw_text, re.IGNORECASE)
-    total_m = re.search(r"(?:Total Due|Amount Due|Grand Total|^Total)\s*:?\s*(-?\s*[$€£]?\s*-?[\d,]+\.\d{2})", raw_text, re.IGNORECASE | re.MULTILINE)
+    def money_after(label: str) -> tuple[float | None, str]:
+        """Amount following a label, plus whatever sat between them (currency code or symbol)."""
+        m = re.search(
+            rf"(?:{label})(?:[ \t]*\([A-Z]{{3}}\))?[ \t]*:?\s*(-)?[ \t]*((?:USD|EUR|GBP|INR|Rs\.?)?[ \t]*[$€£₹]?)[ \t]*(-)?"
+            r"(\d[\d,]*\.\d{2}|(?<=[$€£₹])\d[\d,]*)",
+            raw_text,
+            re.IGNORECASE | re.MULTILINE,
+        )
+        if not m:
+            return None, ""
+        amount = _parse_money(m.group(4))
+        return (-amount if (m.group(1) or m.group(3)) else amount), m.group(2).strip().upper()
+
+    subtotal, _ = money_after(r"Sub[ \-]?total")
+    total, total_marker = None, ""
+    # Most specific label first; a bare "Total" only counts at the start of a line.
+    for label in (r"Total Due", r"Amount Due", r"Grand Total", r"Invoice Total", r"Balance Due", r"^Total"):
+        total, total_marker = money_after(label)
+        if total is not None:
+            break
+
+    adjustments = 0.0
+    for m in re.finditer(
+        r"^[ \t]*(Discount|Shipping|Freight|Handling|Delivery)\b[^:\n]*:[ \t]*(-)?[ \t]*[$€£₹]?[ \t]*(-)?([\d,]+\.\d{2})[ \t]*$",
+        raw_text,
+        re.IGNORECASE | re.MULTILINE,
+    ):
+        amount = _parse_money(m.group(4)) or 0.0
+        adjustments += -amount if (m.group(1).lower() == "discount" or m.group(2) or m.group(3)) else amount
 
     currency_m = re.search(r"Currency:\s*([A-Z]{3})\b", raw_text, re.IGNORECASE)
-    currency = currency_m.group(1).upper() if currency_m else ("EUR" if "€" in raw_text else "GBP" if "£" in raw_text else "USD")
+    currency = currency_m.group(1).upper() if currency_m else normalize_currency(total_marker or ("€" if "€" in raw_text else "£" if "£" in raw_text else "₹" if "₹" in raw_text else ""))
 
     tax_mode = "none"
     tax_amount = 0.0
@@ -248,10 +289,11 @@ def deterministic_extract(raw_text: str) -> dict:
         "po_reference": clean_field(po_match),
         "currency": currency,
         "line_items": line_items,
-        "subtotal": _parse_money(subtotal_m.group(1)) if subtotal_m else None,
+        "subtotal": subtotal,
+        "adjustments": round(adjustments, 2),
         "tax_amount": tax_amount,
         "tax_mode": tax_mode,
-        "total_amount": _parse_money(total_m.group(1)) if total_m else None,
+        "total_amount": total,
     }
 
 
@@ -519,7 +561,7 @@ def process_invoice_stream(
         checks.append({"rule": "Purchase Order", "status": "PASS", "detail": f"{matched_po['po_number']} belongs to this vendor"})
 
     total_val = extracted.get("total_amount")
-    currency = (extracted.get("currency") or "USD").upper()
+    currency = normalize_currency(extracted.get("currency"))
     if matched_po and currency != matched_po.get("currency", "USD"):
         blockers.append(f"Invoice is in {currency} but the PO is in {matched_po.get('currency', 'USD')}")
         checks.append({"rule": "Currency", "status": "FAIL", "detail": f"{currency} vs PO {matched_po.get('currency', 'USD')}"})
@@ -536,6 +578,17 @@ def process_invoice_stream(
     if explicit_po and matched_po and matched_po["po_number"].upper() != explicit_po.upper():
         warnings.append(f"Invoice cites {explicit_po}, which does not exist; {matched_po['po_number']} is our best guess")
         checks.append({"rule": "Cited PO", "status": "WARN", "detail": f"{explicit_po} is not in procurement"})
+
+    if extraction_method.startswith("Gemini") and len(raw_text) >= 25:
+        ai_total, ai_number = extracted.get("total_amount"), extracted.get("invoice_number")
+        unseen = []
+        if ai_total is not None and not amount_in_text(ai_total, raw_text):
+            unseen.append(f"total ${ai_total:,.2f}")
+        if ai_number and _norm(ai_number) not in _norm(raw_text):
+            unseen.append(f"invoice number {ai_number}")
+        if unseen:
+            warnings.append(f"AI read a value that is not printed on the invoice: {', '.join(unseen)}")
+            checks.append({"rule": "AI Read Verification", "status": "WARN", "detail": "; ".join(unseen)})
 
     # Check 2: Duplicate Detection (File hash OR Semantic Vendor+Invoice#)
     dup_run = None
@@ -575,9 +628,10 @@ def process_invoice_stream(
     inv_total = extracted.get("total_amount")
     subtotal_val = extracted.get("subtotal")
     tax_amt = extracted.get("tax_amount") or 0.0
+    adjust = extracted.get("adjustments") or 0.0
     if items and inv_total is not None:
         items_sum = round(sum((li.get("amount") or 0.0) for li in items), 2)
-        expected_total = round(items_sum + tax_amt, 2)
+        expected_total = round(items_sum + tax_amt + adjust, 2)
         math_diff = round(inv_total - expected_total, 2)
         if abs(math_diff) <= policy["math_rounding_tolerance"]:
             checks.append({
@@ -593,7 +647,7 @@ def process_invoice_stream(
                 "detail": f"Expected ${expected_total:,.2f} vs Stated ${inv_total:,.2f} (Discrepancy ${math_diff:,.2f})",
             })
     elif inv_total is not None and subtotal_val is not None:
-        gap = round(inv_total - (subtotal_val + tax_amt), 2)
+        gap = round(inv_total - (subtotal_val + tax_amt + adjust), 2)
         if abs(gap) <= policy["math_rounding_tolerance"]:
             checks.append({
                 "rule": "Subtotal & Tax Reconciliation",
@@ -601,7 +655,7 @@ def process_invoice_stream(
                 "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax (${tax_amt:,.2f}) = ${inv_total:,.2f}",
             })
         else:
-            blockers.append(f"Total does not add up: subtotal + tax = ${subtotal_val + tax_amt:,.2f}, but stated total = ${inv_total:,.2f}")
+            blockers.append(f"Total does not add up: subtotal + tax and charges = ${subtotal_val + tax_amt + adjust:,.2f}, but stated total = ${inv_total:,.2f}")
             checks.append({"rule": "Subtotal & Tax Reconciliation", "status": "FAIL", "detail": f"Discrepancy ${gap:,.2f}"})
     elif inv_total is not None:
         warnings.append("The total could not be checked against line items or a subtotal")

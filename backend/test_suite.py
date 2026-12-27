@@ -207,8 +207,36 @@ def main():
     sheet.insert_image(sheet.rect, pixmap=dot)
     assert run_pipeline("huge.pdf", huge.tobytes())["decision"] == "NEEDS_REVIEW", "oversized page"
 
+    def one(number_line="Invoice #: A-1", total_line="Total Due: $2,000.00", extra=()):
+        return make_pdf_bytes(["VoltEdge Supplies Ltd."], [number_line, "Invoice Date: 2026-12-27", "PO Reference: PO-2026-0930"],
+                              [("UPS", "1", "$2,000.00", "$2,000.00")], ["Subtotal: $2,000.00", *extra, total_line])
+
+    for number_line in ("Invoice # A-1", "Invoice ID: A-1", "Inv No: A-1", "Invoice Number A-1"):
+        engine.reset_state()
+        got = run_pipeline("t.pdf", one(number_line=number_line))
+        assert got["invoice_number"] == "A-1", f"{number_line}: {got['invoice_number']}"
+    for total_line in ("Total Due: USD 2,000.00", "Total Due: $2,000", "Invoice Total: $2,000.00",
+                       "Balance Due: $2,000.00", "TOTAL (USD): $2,000.00"):
+        engine.reset_state()
+        assert run_pipeline("t.pdf", one(total_line=total_line))["decision"] == "AUTO_APPROVED", total_line
+    for extra, total_line in ((("Discount: -$100.00",), "Total Due: $1,900.00"), (("Shipping: $50.00",), "Total Due: $2,050.00")):
+        engine.reset_state()
+        assert run_pipeline("t.pdf", one(total_line=total_line, extra=extra))["decision"] == "AUTO_APPROVED", extra
+
+    real_model = engine.call_gemini_extract
+    fake = dict(vendor_name="VoltEdge Supplies Ltd.", invoice_number="A-1", invoice_date="2026-12-27",
+                po_reference="PO-2026-0930", line_items=[], tax_amount=0, currency="$")
+    try:
+        for amount, expected in ((900, "NEEDS_REVIEW"), (2000, "AUTO_APPROVED")):
+            engine.reset_state()
+            engine.call_gemini_extract = lambda *a, _v=amount, **k: {**fake, "subtotal": _v, "total_amount": _v}
+            got = list(engine.process_invoice_stream("ai.pdf", one(), "fake-key"))[-1]["data"]["decision"]
+            assert got == expected, f"AI total {amount}: {got}"
+    finally:
+        engine.call_gemini_extract = real_model
+
     engine.reset_state()
-    print("ALL 8 SCENARIOS + 26 PAYMENT-CONTROL TESTS PASSED!")
+    print("ALL 8 SCENARIOS + PAYMENT-CONTROL TESTS PASSED!")
 
 
 if __name__ == "__main__":

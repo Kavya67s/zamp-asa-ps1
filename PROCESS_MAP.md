@@ -19,7 +19,7 @@ vendor record; no matching PO; PO belongs to another vendor; currency differs fr
 negative; duplicate (same file, or same vendor + invoice number ignoring punctuation); line items do not add up;
 overage above the review band (5%).
 
-**Send to a person** if any of: the vendor matched by tax ID but not by name; the cited PO does not exist; the total cannot be checked; quantity x price differs from the line amount; the invoice date is unreadable or in the future; the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
+**Send to a person** if any of: the AI read a total or invoice number that is not printed on the page; the vendor matched by tax ID but not by name; the cited PO does not exist; the total cannot be checked; quantity x price differs from the line amount; the invoice date is unreadable or in the future; the layout could not be read; same vendor, amount and date as an earlier invoice; PO was implied; document was scanned; overage is between the tolerance
 (2% and $150) and 5%; amount is above the $25,000 auto-approval limit.
 
 **Auto-approve** otherwise. A person's approval re-checks the PO balance before paying.
