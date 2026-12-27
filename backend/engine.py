@@ -507,7 +507,7 @@ def process_invoice_stream(
             "mandatory_fields_found": f"{4 - len(missing_critical)} of 4",
         },
         (
-            f"Missing critical fields: {', '.join(missing_critical)}"
+            f"Could not find: {', '.join(f.replace('_', ' ') for f in missing_critical)}"
             if missing_critical
             else f"Extracted {len(extracted.get('line_items', []))} line item(s), Total ${extracted.get('total_amount') or 0:,.2f} via {extraction_method}"
         ),
@@ -595,7 +595,7 @@ def process_invoice_stream(
 
     # Check 1: Completeness
     if missing_critical:
-        blockers.append(f"Missing mandatory fields: {', '.join(missing_critical)}")
+        blockers.append(f"Missing mandatory fields: {', '.join(f.replace('_', ' ') for f in missing_critical)}")
         checks.append({"rule": "Mandatory Fields", "status": "FAIL", "detail": f"Missing: {', '.join(missing_critical)}"})
     else:
         checks.append({"rule": "Mandatory Fields", "status": "PASS", "detail": "Invoice #, Date, Vendor, and Total present"})
@@ -827,7 +827,7 @@ def process_invoice_stream(
                 "detail": f"+${variance:,.2f} (+{variance_pct}%) exceeds auto-approve tolerance",
             })
         else:
-            blockers.append(f"PO overage of ${variance:,.2f} ({variance_pct}%) exceeds hard cap")
+            blockers.append(f"PO overage of ${variance:,.2f} ({variance_pct}%) is more than the {policy['review_band_pct']:g}% we allow")
             checks.append({
                 "rule": "PO Balance & Tolerance",
                 "status": "FAIL",
@@ -899,7 +899,7 @@ def process_invoice_stream(
                 f"We received {filename} for Invoice {inv_num} ({f'${inv_total:,.2f}' if inv_total else ''}). "
                 f"Our records show we already have this invoice under {dup_run['run_id']} ({dup_run['decision']}).\n\n"
                 f"No action is needed if this was a reminder copy; if this represents a separate charge, please issue a new invoice number.\n\n"
-                f"Best regards,\nZamp Accounts Payable"
+                f"Best regards,\nAccounts Payable"
             )
         else:
             action = "Hold payment & send vendor clarification/rejection notice."
@@ -909,7 +909,7 @@ def process_invoice_stream(
                 f"Hi {matched_vendor['name'] if matched_vendor else 'Billing Team'},\n\n"
                 f"We received your invoice ({filename}), however our automated AP review flagged the following issue(s):\n"
                 + "\n".join(f"- {b}" for b in blockers)
-                + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nZamp Accounts Payable"
+                + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nAccounts Payable"
             )
     elif needs_signoff or doc_type == "scanned_pdf" or po_match_type == "implied" or any(c["status"] == "WARN" for c in checks):
         decision = "NEEDS_REVIEW"

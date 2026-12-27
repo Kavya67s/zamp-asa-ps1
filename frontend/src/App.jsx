@@ -212,6 +212,55 @@ function StageHumanView({ stage }) {
   );
 }
 
+function HowItDecides({ policy }) {
+  const groups = [
+    ['Pays on its own', 'text-emerald-700', [
+      'The vendor is approved and the purchase order is theirs, open and in the same currency.',
+      'The invoice number, date and total were found, and the lines add up.',
+      `It fits the remaining PO balance, or is over by no more than ${policy.po_tolerance_pct}% and $${policy.po_tolerance_abs}.`,
+      'Nothing looks unusual.',
+    ]],
+    ['Asks a person', 'text-amber-700', [
+      'We may have misread it: a field or a line could not be read, or it is a scan.',
+      'It may not be payable: credit note, quote, cancelled, deposit or payment already made.',
+      'It does not quite fit: PO not written on it, different goods, a look-alike of an earlier invoice.',
+      `It is over the PO by up to ${policy.review_band_pct}%, or above the auto-approval limit.`,
+    ]],
+    ['Rejects, and drafts a note to the vendor', 'text-rose-700', [
+      'The vendor is not approved, or there is no matching purchase order.',
+      'It is the same invoice sent twice.',
+      'The invoice itself says a field is missing, or it clearly does not add up.',
+      `It is more than ${policy.review_band_pct}% over what is left on the PO.`,
+    ]],
+  ];
+  return (
+    <div className="space-y-4">
+      <p className="text-sm text-slate-700">
+        One principle: <strong>when unsure, ask a person.</strong> Software reads the invoice; fixed rules, not an AI, decide about money.
+      </p>
+      <div className="grid gap-4 md:grid-cols-3">
+        {groups.map(([title, colour, lines]) => (
+          <div key={title} className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
+            <h2 className={`text-sm font-semibold mb-2 ${colour}`}>{title}</h2>
+            <ul className="list-disc pl-4 space-y-1.5 text-xs text-slate-700">
+              {lines.map((line) => <li key={line}>{line}</li>)}
+            </ul>
+          </div>
+        ))}
+      </div>
+      <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm text-xs text-slate-700">
+        <h2 className="text-sm font-semibold mb-2">Assumptions and limits of this demo</h2>
+        <ul className="list-disc pl-4 space-y-1.5">
+          <li>Invoices are uploaded here; reading them from email and writing to an ERP are not built.</li>
+          <li>One currency per PO. Tax is checked for arithmetic, not for the correct rate. Bank details are not checked.</li>
+          <li>The built-in reader suits tabular invoices. Unusual layouts are often held for a person.</li>
+          <li>There is no login, and data resets when the app is redeployed.</li>
+        </ul>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState('live');
   const [samples, setSamples] = useState([]);
@@ -265,7 +314,9 @@ export default function App() {
 
   // On a phone the result sits below the scenario list, so bring it into view when a run starts.
   useEffect(() => {
-    if (isRunning && window.innerWidth < 1024) resultRef.current?.scrollIntoView({ behavior: 'smooth' });
+    if (!isRunning) return;
+    if (window.innerWidth < 1024) resultRef.current?.scrollIntoView({ behavior: 'smooth' });
+    else window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [isRunning]);
 
   useEffect(() => {
@@ -429,6 +480,26 @@ export default function App() {
     setActiveTab('live');
   };
 
+  const reasonsFor = (run) => {
+    if (run.human_resolution || run.decision === 'AUTO_APPROVED') return [];
+    const checks = run.stages?.find((st) => st.stage === 4)?.details;
+    return [...(checks?.blockers || []), ...(checks?.warnings || [])];
+  };
+
+  const exportCsv = () => {
+    // Text from an uploaded PDF must never be run as a spreadsheet formula.
+    const cell = (v) => `"${String(v ?? '').replace(/^[=+\-@\t\r]/, "'$&").replace(/"/g, '""')}"`;
+    const head = ['Processed', 'Run ID', 'File', 'Vendor', 'Invoice #', 'PO #', 'Amount', 'Decision', 'Reason'];
+    const body = visibleRuns.map((r) => [r.processed_at, r.run_id, r.filename, r.vendor_name, r.invoice_number,
+      r.po_number, r.total_amount, r.decision, r.summary]);
+    const url = URL.createObjectURL(new Blob([[head, ...body].map((row) => row.map(cell).join(',')).join('\n')], { type: 'text/csv' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'invoice-runs.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   // The seeded prior installment is ledger history, not something this process decided.
   const processed = runs.filter((r) => !r.run_id.startsWith('RUN-SEED'));
   const visibleRuns = statusFilter === 'ALL' ? runs : runs.filter((r) => r.decision === statusFilter);
@@ -529,6 +600,14 @@ export default function App() {
                 <LayoutDashboard className="w-3.5 h-3.5" />
                 Dashboard ({processed.length})
               </button>
+              <button
+                onClick={() => setActiveTab('rules')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
+                  activeTab === 'rules' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                How it decides
+              </button>
             </div>
 
             <button
@@ -619,7 +698,9 @@ export default function App() {
             {error}
           </div>
         )}
-        {activeTab === 'live' ? (
+        {activeTab === 'rules' ? (
+          <HowItDecides policy={procurement.policy || policyForm} />
+        ) : activeTab === 'live' ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
             {/* Left Sidebar: Inputs & Test Scenarios */}
             <div className="lg:col-span-4 space-y-5 min-w-0">
@@ -664,6 +745,8 @@ export default function App() {
                 <div className="space-y-2.5">
                   {samples.map((s) => {
                     const isActive = activeFilename === s.filename;
+                    const needsOriginal = s.filename.includes('RESEND') &&
+                      !runs.some((r) => r.invoice_number === 'INV-2026-1042' && r.decision !== 'REJECTED');
                     return (
                       <div
                         key={s.filename}
@@ -688,11 +771,11 @@ export default function App() {
                         <div className="flex items-center gap-2">
                           <button
                             onClick={() => runSample(s.filename)}
-                            disabled={isRunning}
+                            disabled={isRunning || needsOriginal}
                             className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer"
                           >
                             <Play className="w-3 h-3" />
-                            Run Live
+                            {needsOriginal ? 'Run the Happy Path first' : 'Run Live'}
                           </button>
                           <button
                             onClick={() => setPreviewPdf(s)}
@@ -777,8 +860,15 @@ export default function App() {
                                 )}
                               </div>
                               <p className={`text-sm font-medium ${style.text}`}>
-                                {currentRun.summary}
+                                {reasonsFor(currentRun).length > 1
+                                  ? currentRun.decision === 'REJECTED' ? 'Not paid. Problems found:' : 'Waiting for a person. Please check:'
+                                  : currentRun.summary}
                               </p>
+                              {reasonsFor(currentRun).length > 1 && (
+                                <ul className="mt-1.5 list-disc pl-4 space-y-0.5 text-xs">
+                                  {reasonsFor(currentRun).map((reason) => <li key={reason}>{reason}</li>)}
+                                </ul>
+                              )}
                             </div>
                           </div>
 
@@ -1035,7 +1125,7 @@ export default function App() {
                 <div className="text-2xl font-bold text-indigo-700 mt-1">{stats.touchlessRate}%</div>
               </div>
               <div className="bg-white rounded-xl border border-slate-200 p-4 shadow-sm">
-                <div className="text-xs text-rose-600 font-medium">Held From Payment</div>
+                <div className="text-xs text-rose-600 font-medium">Rejected, Not Paid</div>
                 <div className="text-xl font-bold text-rose-700 mt-1">{formatCurrency(stats.blockedValue)}</div>
               </div>
             </div>
@@ -1044,6 +1134,9 @@ export default function App() {
               <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-slate-900">Invoice Processing History</h2>
                 <div className="flex flex-wrap gap-1.5">
+                  <button onClick={exportCsv} className="text-[11px] font-medium px-2.5 py-1 rounded-full border border-indigo-200 text-indigo-700 cursor-pointer">
+                    Export CSV
+                  </button>
                   {['ALL', 'NEEDS_REVIEW', 'AUTO_APPROVED', 'APPROVED', 'REJECTED'].map((key) => (
                     <button
                       key={key}
@@ -1070,6 +1163,7 @@ export default function App() {
                       <th className="px-4 py-2.5">PO #</th>
                       <th className="px-4 py-2.5">Amount</th>
                       <th className="px-4 py-2.5">Decision</th>
+                      <th className="px-4 py-2.5">Why</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 text-xs">
@@ -1079,23 +1173,28 @@ export default function App() {
                         <tr
                           key={r.run_id}
                           onClick={() => !isRunning && inspectRun(r)}
+                          onKeyDown={(e) => e.key === 'Enter' && !isRunning && inspectRun(r)}
+                          tabIndex={0}
                           className="hover:bg-slate-50 cursor-pointer transition"
                         >
                           <td className="px-4 py-3 text-slate-600 whitespace-nowrap">
                             {new Date(r.processed_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
                           </td>
-                          <td className="px-4 py-3 font-mono text-slate-600">{r.run_id}</td>
+                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-600">{r.run_id}</td>
                           <td className="px-4 py-3 font-medium text-slate-900">{r.filename}</td>
                           <td className="px-4 py-3 text-slate-700">{r.vendor_name}</td>
-                          <td className="px-4 py-3 font-mono text-slate-700">{r.invoice_number}</td>
-                          <td className="px-4 py-3 font-mono text-slate-700">{r.po_number}</td>
+                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-700">{r.invoice_number}</td>
+                          <td className="px-4 py-3 font-mono whitespace-nowrap text-slate-700">{r.po_number}</td>
                           <td className="px-4 py-3 font-mono font-semibold text-slate-900">
                             {formatCurrency(r.total_amount)}
                           </td>
                           <td className="px-4 py-3">
-                            <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${st.badge}`}>
+                            <span className={`text-[10px] font-bold whitespace-nowrap px-2 py-0.5 rounded-full border ${st.badge}`}>
                               {st.label}
                             </span>
+                          </td>
+                          <td className="px-4 py-3 text-slate-600 max-w-xs truncate" title={r.summary}>
+                            {r.run_id.startsWith('RUN-SEED') ? 'Sample data: an earlier payment on this PO' : r.summary}
                           </td>
                         </tr>
                       );
@@ -1140,7 +1239,7 @@ export default function App() {
                           </td>
                           <td className="px-4 py-3">
                             <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-700">
-                              {po.status}
+                              {po.status.replace('_', ' ')}
                             </span>
                           </td>
                         </tr>
