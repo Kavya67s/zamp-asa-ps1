@@ -249,6 +249,8 @@ def resolve_run(run_id: str, req: ResolveRequest):
 
         if action == "APPROVE":
             failed = [s for s in target.get("stages", []) if s["stage"] == 4 and s["details"].get("blockers")]
+            if req.verified_total is not None and target.get("total_amount") is not None:
+                raise HTTPException(status_code=409, detail="Cannot override an already-extracted invoice total.")
             amt = round(req.verified_total, 2) if req.verified_total is not None else target.get("total_amount")
             if failed or not amt or amt <= 0:
                 raise HTTPException(status_code=409, detail="This invoice failed safety checks, so it cannot be paid from here. Reject it or upload a corrected copy.")

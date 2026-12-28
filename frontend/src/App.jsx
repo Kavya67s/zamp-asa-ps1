@@ -370,6 +370,7 @@ export default function App() {
   const runSample = async (filename) => {
     setRawJsonStages({});
     setReviewNote('');
+    setVerifiedTotal('');
     setError('');
     setActiveTab('live');
     setIsRunning(true);
@@ -395,6 +396,7 @@ export default function App() {
   const handleFileUpload = async (file) => {
     setRawJsonStages({});
     setReviewNote('');
+    setVerifiedTotal('');
     if (!file) return;
     setError('');
     setActiveTab('live');
@@ -492,6 +494,7 @@ export default function App() {
   const inspectRun = (run) => {
     setRawJsonStages({});
     setReviewNote('');
+    setVerifiedTotal('');
     setCurrentRun(run);
     setLiveStages(run.stages || []);
     setActiveFilename(run.filename);
