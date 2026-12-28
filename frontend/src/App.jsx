@@ -71,6 +71,7 @@ const STAGE_BADGE = {
 };
 
 const CHECK_BADGE = {
+  CONFIRM: 'bg-amber-100 text-amber-800',
   PASS: 'bg-emerald-100 text-emerald-700',
   'PASS (TOLERANCE)': 'bg-teal-100 text-teal-700',
   WARN: 'bg-amber-100 text-amber-700',
@@ -116,7 +117,7 @@ function StageHumanView({ stage }) {
         </div>
         {d.missing_critical_fields?.length > 0 && (
           <div className="bg-rose-50 border border-rose-200 text-rose-800 rounded-md px-3 py-2 font-medium">
-            Missing mandatory fields: {d.missing_critical_fields.join(', ')}
+            Missing mandatory fields: {d.missing_critical_fields.join(', ').replaceAll('_', ' ')}
           </div>
         )}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-50 rounded-md p-2.5 border border-slate-200">
@@ -134,7 +135,7 @@ function StageHumanView({ stage }) {
           </div>
           <div>
             <span className="text-[10px] uppercase text-slate-500 block">Tax Mode / Total</span>
-            <span className="font-semibold text-slate-900">{ex.tax_mode} · {formatCurrency(ex.total_amount)}</span>
+            <span className="font-semibold text-slate-900">{ex.tax_mode === 'embedded' ? 'Tax included' : ex.tax_mode === 'none' ? 'No tax' : 'Tax added'} · {formatCurrency(ex.total_amount)}</span>
           </div>
         </div>
         {ex.line_items?.length > 0 && (
@@ -366,6 +367,7 @@ export default function App() {
   };
 
   const runSample = async (filename) => {
+    setRawJsonStages({});
     setReviewNote('');
     setError('');
     setActiveTab('live');
@@ -390,6 +392,7 @@ export default function App() {
   };
 
   const handleFileUpload = async (file) => {
+    setRawJsonStages({});
     setReviewNote('');
     if (!file) return;
     setError('');
@@ -432,6 +435,11 @@ export default function App() {
   };
 
   const handleSavePolicy = async () => {
+    const limits = { po_tolerance_pct: 50, po_tolerance_abs: 10000, review_band_pct: 50 };
+    if (Object.entries(limits).some(([key, max]) => policyForm[key] === '' || !(Number(policyForm[key]) >= 0 && Number(policyForm[key]) <= max))) {
+      setError('Those limits are not valid: use 0 to 50 for percentages and 0 to 10,000 for the dollar cap.');
+      return;
+    }
     const res = await fetch('/api/policy', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -474,6 +482,7 @@ export default function App() {
   };
 
   const inspectRun = (run) => {
+    setRawJsonStages({});
     setReviewNote('');
     setCurrentRun(run);
     setLiveStages(run.stages || []);
@@ -585,7 +594,7 @@ export default function App() {
 
             <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200">
               <button
-                onClick={() => setActiveTab('live')}
+                onClick={() => { setActiveTab('live'); setShowKeyInput(false); }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   activeTab === 'live' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -594,7 +603,7 @@ export default function App() {
                 Live Run
               </button>
               <button
-                onClick={() => setActiveTab('dashboard')}
+                onClick={() => { setActiveTab('dashboard'); setShowKeyInput(false); }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   activeTab === 'dashboard' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -603,7 +612,7 @@ export default function App() {
                 Dashboard ({processed.length})
               </button>
               <button
-                onClick={() => setActiveTab('rules')}
+                onClick={() => { setActiveTab('rules'); setShowKeyInput(false); }}
                 className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium transition cursor-pointer ${
                   activeTab === 'rules' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -633,6 +642,8 @@ export default function App() {
                 <input
                   type="number"
                   step="0.5"
+                  min="0"
+                  max="50"
                   value={policyForm.po_tolerance_pct}
                   onChange={(e) => setPolicyForm({ ...policyForm, po_tolerance_pct: e.target.value })}
                   className="w-16 px-2 py-1 bg-white border border-slate-300 rounded font-mono"
@@ -643,6 +654,8 @@ export default function App() {
                 <input
                   type="number"
                   step="10"
+                  min="0"
+                  max="10000"
                   value={policyForm.po_tolerance_abs}
                   onChange={(e) => setPolicyForm({ ...policyForm, po_tolerance_abs: e.target.value })}
                   className="w-20 px-2 py-1 bg-white border border-slate-300 rounded font-mono"
@@ -653,6 +666,8 @@ export default function App() {
                 <input
                   type="number"
                   step="0.5"
+                  min="0"
+                  max="50"
                   value={policyForm.review_band_pct}
                   onChange={(e) => setPolicyForm({ ...policyForm, review_band_pct: e.target.value })}
                   className="w-16 px-2 py-1 bg-white border border-slate-300 rounded font-mono"
@@ -673,7 +688,7 @@ export default function App() {
             <div className="max-w-7xl mx-auto flex items-center gap-3">
               <Sparkles className="w-4 h-4 text-indigo-600 shrink-0" />
               <span className="text-xs text-slate-600">
-                Optional Gemini API Key (enables Gemini 2.5 Flash Vision OCR on any arbitrary scanned PDF):
+                Optional Gemini API key, to read scans with Gemini. Kept only in this tab, never saved:
               </span>
               <input
                 type="password"
@@ -682,6 +697,11 @@ export default function App() {
                 placeholder="AIza..."
                 className="flex-1 max-w-sm px-2.5 py-1 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-indigo-500"
               />
+              {geminiKey && (
+                <button onClick={() => setGeminiKey('')} className="text-xs font-medium text-rose-600 cursor-pointer">
+                  Clear
+                </button>
+              )}
               <button
                 onClick={() => setShowKeyInput(false)}
                 className="text-xs font-medium text-indigo-600 hover:text-indigo-800 cursor-pointer"
@@ -1248,6 +1268,11 @@ export default function App() {
                           </td>
                           <td className="px-4 py-3 font-mono font-semibold text-indigo-700">
                             {formatCurrency(rem)}
+                            {po.already_invoiced_amount > po.total_amount && (
+                              <span className="block text-[10px] font-medium text-amber-700">
+                                over by {formatCurrency(po.already_invoiced_amount - po.total_amount)}
+                              </span>
+                            )}
                           </td>
                           <td className="px-4 py-3">
                             <span className="text-[10px] font-semibold uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-700">

@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 import os
+from datetime import datetime, timezone
 import queue
 import threading
 import shutil
@@ -261,6 +262,13 @@ def resolve_run(run_id: str, req: ResolveRequest):
         else:
             target["decision"] = "REJECTED"
             target["human_resolution"] = {"action": "REJECTED_BY_ANALYST", "note": req.note or "Rejected by AP Analyst"}
+
+        # The first decision stays on record; this says who changed it, from what, and when.
+        target.setdefault("original_decision", "NEEDS_REVIEW")
+        target.setdefault("original_summary", target["summary"])
+        target["human_resolution"].update(
+            previous_decision="NEEDS_REVIEW", reviewed_at=datetime.now(timezone.utc).isoformat()
+        )
 
         # Keep the trace honest: the final stage now reflects the person's decision.
         if target.get("stages"):

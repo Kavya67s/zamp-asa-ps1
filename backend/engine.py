@@ -190,6 +190,22 @@ def last_amount(row: str) -> float | None:
     return _parse_money(found[-1]) if found else None
 
 
+def vendor_wording(problem: str) -> str:
+    """The reviewer sees our exact reason; the vendor gets one that reveals nothing internal."""
+    for start, message in (
+        ("PO overage", "The total is higher than the value remaining on the purchase order."),
+        ("Tax ID", "The tax ID on the invoice does not match our records."),
+        ("Vendor '", "We could not match this invoice to a registered supplier account."),
+        ("No matching", "We could not match this invoice to a purchase order."),
+        ("No purchase order", "We could not match this invoice to a purchase order."),
+        ("PO ", "The purchase order on this invoice could not be matched to your account."),
+        ("Duplicate", "We have already received an invoice with this number."),
+    ):
+        if problem.startswith(start):
+            return message
+    return problem
+
+
 def parse_line_items(rows: str) -> tuple[list, int, set]:
     """Items under the table header. Every other row with an amount must be a known total,
     tax or charge; anything else counts as unread, so it is never silently ignored."""
@@ -612,7 +628,7 @@ def process_invoice_stream(
     # Check 1: Completeness
     if missing_critical:
         blockers.append(f"Missing mandatory fields: {', '.join(f.replace('_', ' ') for f in missing_critical)}")
-        checks.append({"rule": "Mandatory Fields", "status": "FAIL", "detail": f"Missing: {', '.join(missing_critical)}"})
+        checks.append({"rule": "Mandatory Fields", "status": "FAIL", "detail": f"Missing: {', '.join(f.replace('_', ' ') for f in missing_critical)}"})
     else:
         checks.append({"rule": "Mandatory Fields", "status": "PASS", "detail": "Invoice #, Date, Vendor, and Total present"})
 
@@ -881,14 +897,18 @@ def process_invoice_stream(
             })
 
     needs_signoff = inv_total is not None and inv_total > policy["auto_approve_max_amount"]
+    def confirm(rule: str, message: str):
+        warnings.append(message)
+        checks.append({"rule": rule, "status": "CONFIRM", "detail": message})
+
     if needs_signoff:
-        warnings.append(f"Amount is above the ${policy['auto_approve_max_amount']:,.0f} auto-approval limit")
+        confirm("Approval Limit", f"Amount is above the ${policy['auto_approve_max_amount']:,.0f} auto-approval limit")
 
     # Check 5: Implied PO / Scanned PDF Confidence Gate
     if po_match_type == "implied" and not explicit_po:
-        warnings.append("PO was matched by implication (no explicit PO # on invoice) — human confirmation recommended")
+        confirm("PO Not Written On Invoice", "PO was matched by implication (no explicit PO # on invoice) — human confirmation recommended")
     if doc_type == "scanned_pdf":
-        warnings.append("Source document is a scanned image PDF — verify OCR accuracy before payment")
+        confirm("Scanned Document", "Source document is a scanned image PDF — verify OCR accuracy before payment")
 
     # Reject only what was fully read. If we may have misread the page, a problem that depends
     # on our reading becomes a question for a person (who must say why if they approve).
@@ -944,7 +964,7 @@ def process_invoice_stream(
                 f"Subject: Duplicate Invoice Notice — {inv_num} ({filename})\n\n"
                 f"Hi {matched_vendor['name'] if matched_vendor else 'Billing Team'},\n\n"
                 f"We received {filename} for Invoice {inv_num} ({f'${inv_total:,.2f}' if inv_total else ''}). "
-                f"Our records show we already have this invoice under {dup_run['run_id']} ({dup_run['decision']}).\n\n"
+                f"Our records show we have already received this invoice.\n\n"
                 f"No action is needed if this was a reminder copy; if this represents a separate charge, please issue a new invoice number.\n\n"
                 f"Best regards,\nAccounts Payable"
             )
@@ -955,7 +975,7 @@ def process_invoice_stream(
                 f"Subject: Action Required — Invoice {inv_num or '[Missing #]'} ({filename})\n\n"
                 f"Hi {matched_vendor['name'] if matched_vendor else 'Billing Team'},\n\n"
                 f"We received your invoice ({filename}), however our automated AP review flagged the following issue(s):\n"
-                + "\n".join(f"- {b}" for b in blockers)
+                + "\n".join(f"- {vendor_wording(b)}" for b in blockers)
                 + "\n\nPlease reply with a corrected invoice so we can process payment promptly.\n\nBest regards,\nAccounts Payable"
             )
     elif needs_signoff or doc_type == "scanned_pdf" or po_match_type == "implied" or any(c["status"] == "WARN" for c in checks):
@@ -1015,6 +1035,8 @@ def process_invoice_stream(
         "po_number": matched_po["po_number"] if matched_po else "UNMATCHED",
         "total_amount": inv_total,
         "summary": reasoning,
+        "original_decision": decision,
+        "original_summary": reasoning,
         "vendor_email_draft": vendor_email_draft,
         "extracted": extracted,
         "stages": stages_log,
