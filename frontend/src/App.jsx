@@ -419,6 +419,7 @@ export default function App() {
       } catch (e) {
         console.error(e);
         setError(e.message);
+        setActiveFilename('');
         setIsRunning(false);
       }
     };
@@ -438,6 +439,10 @@ export default function App() {
     const limits = { po_tolerance_pct: 50, po_tolerance_abs: 10000, review_band_pct: 50 };
     if (Object.entries(limits).some(([key, max]) => policyForm[key] === '' || !(Number(policyForm[key]) >= 0 && Number(policyForm[key]) <= max))) {
       setError('Those limits are not valid: use 0 to 50 for percentages and 0 to 10,000 for the dollar cap.');
+      return;
+    }
+    if (Number(policyForm.review_band_pct) < Number(policyForm.po_tolerance_pct)) {
+      setError('The review cap must be at least the auto-approve tolerance.');
       return;
     }
     const res = await fetch('/api/policy', {
@@ -904,7 +909,9 @@ export default function App() {
                                 value={reviewNote}
                                 onChange={(e) => setReviewNote(e.target.value)}
                                 aria-label="Review note"
-                                placeholder={currentRun.note_required ? 'Why is this safe to pay? (required)' : 'Note for the audit trail (optional)'}
+                                placeholder={!currentRun.total_amount || currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length
+                                  ? 'Reason for rejecting (optional)'
+                                  : currentRun.note_required ? 'Why is this safe to pay? (required)' : 'Note for the audit trail (optional)'}
                                 className="px-2.5 py-1.5 w-60 text-xs bg-white border border-slate-300 rounded-lg"
                               />
                               {currentRun.total_amount && !currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length && (

@@ -388,6 +388,29 @@ def main():
         draft = run_pipeline("b.pdf", bad)["vendor_email_draft"]
         assert not any(w in draft for w in ("RUN-", "AUTO_APPROVED", "5%", "impersonation")), draft
 
+    # Cards and counts agree; a credit note on a used-up PO gets no vendor email.
+    engine.reset_state()
+    blank = pymupdf.open()
+    blank.new_page().insert_text((50, 80), "Meeting notes about the roadmap")
+    stage = run_pipeline("n.pdf", blank.tobytes())["stages"][3]["details"]
+    assert len(stage["blockers"]) == sum(c["status"] == "FAIL" for c in stage["checks"]), stage
+    engine.reset_state()
+    run_pipeline("a.pdf", cloud(std_tail))
+    note = run_pipeline("b.pdf", cloud(["Total Due: $500.00"], [("Kubernetes", "1", "$500.00", "$500.00")], meta=["CREDIT NOTE", "Invoice #: CN-1", *cs_meta[1:]]))
+    assert note["decision"] == "NEEDS_REVIEW" and not note["vendor_email_draft"], note["summary"]
+
+    for bad in ({"po_tolerance_pct": 10, "po_tolerance_abs": 150, "review_band_pct": 5},):
+        try:
+            api.update_policy(api.PolicyUpdateRequest(**bad))
+            raise AssertionError("review cap below tolerance was accepted")
+        except api.HTTPException as e:
+            assert e.status_code == 422
+    try:
+        api.process_upload_stream(api.ProcessUploadRequest(filename="x.pdf", content_base64=""))
+        raise AssertionError("empty upload was accepted")
+    except api.HTTPException as e:
+        assert e.status_code == 400
+
     columns = pymupdf.open()
     page = columns.new_page()
     for i, line in enumerate(["VoltEdge Supplies Ltd.", *head]):

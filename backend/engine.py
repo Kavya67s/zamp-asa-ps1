@@ -923,10 +923,12 @@ def process_invoice_stream(
         math_read = b.startswith(("Line-item math", "Total does not")) and (not_understood or doc_type == "scanned_pdf") and not printed_missing
         if missing_read or math_read:
             blockers.remove(b)
-            softened.append(f"Please confirm on the document: {b}")
-    for message in softened:
+            rules = ("Mandatory Fields",) if missing_read else ("Line-Item Math Reconciliation", "Subtotal & Tax Reconciliation")
+            softened.append((rules, f"Please confirm on the document: {b}"))
+    for rules, message in softened:
         warnings.append(message)
-        checks.append({"rule": "Needs a Human Read", "status": "WARN", "detail": message})
+        card = next(c for c in checks if c["rule"] in rules and c["status"] == "FAIL")
+        card.update(status="WARN", detail=message)
 
     d4 = int((time.perf_counter() - t0) * 1000)
     yield emit_stage(
@@ -944,7 +946,8 @@ def process_invoice_stream(
     t0 = time.perf_counter()
     # No total and no line items means we failed to read it; don't blame the vendor.
     unreadable = extracted.get("total_amount") is None and not extracted.get("line_items")
-    uncertain = not dup_run and bool(blockers) and doc_type == "scanned_pdf"
+    not_a_bill = [c["detail"] for c in checks if c["rule"] in ("Document Type", "Already Paid") and c["status"] == "WARN"]
+    uncertain = not dup_run and bool(blockers) and (doc_type == "scanned_pdf" or bool(not_a_bill))
     if unreadable:
         decision = "NEEDS_REVIEW"
         action = "Key in or check this invoice by hand. No email has been drafted to the vendor."
@@ -953,7 +956,8 @@ def process_invoice_stream(
     elif uncertain:
         decision = "NEEDS_REVIEW"
         action = "Check by hand. No email has been drafted to the vendor."
-        reasoning = "Routed for review, because we may have misread it: " + "; ".join(blockers) + "."
+        why = "this may not be a bill to pay" if not_a_bill else "we may have misread it"
+        reasoning = f"Routed for review, because {why}: " + "; ".join(not_a_bill + blockers) + "."
         vendor_email_draft = None
     elif blockers:
         decision = "REJECTED"

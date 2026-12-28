@@ -164,11 +164,13 @@ def reset_procurement():
 
 @app.post("/api/policy")
 def update_policy(req: PolicyUpdateRequest):
+    if req.review_band_pct < req.po_tolerance_pct:
+        raise HTTPException(status_code=422, detail="The review cap must be at least the auto-approve tolerance.")
     with STATE_LOCK:
         state = load_state()
         state["policy"]["po_tolerance_pct"] = max(0.0, min(50.0, req.po_tolerance_pct))
         state["policy"]["po_tolerance_abs"] = max(0.0, req.po_tolerance_abs)
-        state["policy"]["review_band_pct"] = max(state["policy"]["po_tolerance_pct"], min(50.0, req.review_band_pct))
+        state["policy"]["review_band_pct"] = req.review_band_pct
         save_state(state)
         return {"policy": state["policy"]}
 
@@ -203,6 +205,9 @@ def process_upload_stream(req: ProcessUploadRequest):
 
     if len(pdf_bytes) > MAX_PDF_BYTES:
         raise HTTPException(status_code=413, detail="PDF is larger than 10 MB")
+
+    if b"%PDF" not in pdf_bytes[:1024]:
+        raise HTTPException(status_code=400, detail="That file is not a PDF, so nothing was processed.")
 
     api_key = req.gemini_api_key or os.environ.get("GEMINI_API_KEY", "")
 
