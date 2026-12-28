@@ -411,6 +411,19 @@ def main():
     except api.HTTPException as e:
         assert e.status_code == 400
 
+    # Credit notes in either notation, and unreadable totals.
+    for name, amount in (("minus", "-$500.00"), ("brackets", "($500.00)")):
+        engine.reset_state()
+        credit = run_pipeline(name, make_pdf_bytes(
+            ["CREDIT NOTE", "CloudScale Infrastructure Inc."], cs_meta, [("Kubernetes", "1", amount, amount)], [f"Total Due: {amount}"]))
+        assert credit["total_amount"] == -500.0, f"{name}: {credit['total_amount']}"
+        assert credit["extracted"]["vendor_name"] == "CloudScale Infrastructure Inc.", credit["extracted"]["vendor_name"]
+        assert credit["po_math"] is None and "$-" not in str(credit["stages"]), name
+    engine.reset_state()
+    for number in ("CN-99", "INV-BIG-1"):
+        unread = run_pipeline(number, cloud(["Sum to settle $100.00"], [("Kubernetes", "1", "$100.00", "$100.00")], meta=[f"Invoice #: {number}", *cs_meta[1:]]))
+    assert "Possible duplicate" not in unread["summary"], unread["summary"]
+
     columns = pymupdf.open()
     page = columns.new_page()
     for i, line in enumerate(["VoltEdge Supplies Ltd.", *head]):

@@ -225,7 +225,7 @@ function HowItDecides({ policy }) {
       'We may have misread it: a field or a line could not be read, or it is a scan.',
       'It may not be payable: credit note, quote, cancelled, deposit or payment already made.',
       'It does not quite fit: PO not written on it, different goods, a look-alike of an earlier invoice.',
-      `It is over the PO by up to ${policy.review_band_pct}%, or above the auto-approval limit.`,
+      `It is over the PO by up to ${policy.review_band_pct}%, or above the $${Number(policy.auto_approve_max_amount ?? 25000).toLocaleString('en-US')} auto-approval limit.`,
     ]],
     ['Rejects, and drafts a note to the vendor', 'text-rose-700', [
       'The vendor is not approved, or there is no matching purchase order.',
@@ -530,7 +530,7 @@ export default function App() {
       ? Math.round((processed.filter((r) => r.decision === 'AUTO_APPROVED').length / processed.length) * 100)
       : 0,
     blockedValue: runs
-      .filter((r) => r.decision === 'REJECTED' && r.total_amount)
+      .filter((r) => r.decision === 'REJECTED' && r.total_amount > 0) // a credit note must not shrink the figure
       .reduce((acc, r) => acc + Number(r.total_amount), 0),
   };
 

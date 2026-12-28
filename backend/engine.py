@@ -206,6 +206,10 @@ def vendor_wording(problem: str) -> str:
     return problem
 
 
+def money(value: float) -> str:
+    return f"-${abs(value):,.2f}" if value < 0 else f"${value:,.2f}"
+
+
 def parse_line_items(rows: str) -> tuple[list, int, set]:
     """Items under the table header. Every other row with an amount must be a known total,
     tax or charge; anything else counts as unread, so it is never silently ignored."""
@@ -253,7 +257,9 @@ def deterministic_extract(raw_text: str, rows: str = "") -> dict:
     # Vendor name: typically first non-header line after BILL TO
     def not_a_name(ln: str) -> bool:
         return ln.upper().startswith(("INVOICE", "TAX INVOICE", "BILL TO")) or bool(
-            re.match(r"(Page \d|(From|Vendor|Supplier|Sold By)\s*:?$|(Tax ID|EIN|VAT|GSTIN)\b)", ln, re.IGNORECASE))
+            re.match(r"(Page \d|(From|Vendor|Supplier|Sold By)\s*:?$|(Tax ID|EIN|VAT|GSTIN)\b)", ln, re.IGNORECASE)) or bool(re.match(
+            r"\W*(credit note|credit memo|debit note|pro[ \-]?forma|statement|receipt|refund|quotation|quote|estimate|"
+            r"order confirmation|delivery note|draft|cancelled|void|paid)\W*$", ln, re.IGNORECASE))
 
     start = 0
     for i, ln in enumerate(lines):
@@ -306,7 +312,7 @@ def deterministic_extract(raw_text: str, rows: str = "") -> dict:
     def money_after(label: str) -> tuple[float | None, str]:
         """Amount following a label, plus whatever sat between them (currency code or symbol)."""
         m = re.search(
-            rf"(?:{label})(?:[ \t]*\([A-Z]{{3}}\))?[ \t]*:?[ \t]*(-)?[ \t]*((?:USD|EUR|GBP|INR|Rs\.?)?[ \t]*[$€£₹]?)[ \t]*(-)?"
+            rf"(?:{label})(?:[ \t]*\([A-Z]{{3}}\))?[ \t]*:?[ \t]*(\(|-)?[ \t]*((?:USD|EUR|GBP|INR|Rs\.?)?[ \t]*[$€£₹]?)[ \t]*(-)?"
             r"(\d[\d,]*\.\d{2}(?![\d,.])|(?<=[$€£₹])\d[\d,]*(?![\d,.]))",
             rows,
             re.IGNORECASE | re.MULTILINE,
@@ -538,7 +544,7 @@ def process_invoice_stream(
         (
             f"Could not find: {', '.join(f.replace('_', ' ') for f in missing_critical)}"
             if missing_critical
-            else f"Extracted {len(extracted.get('line_items', []))} line item(s), Total ${extracted.get('total_amount') or 0:,.2f} via {extraction_method}"
+            else f"Extracted {len(extracted.get('line_items', []))} line item(s), Total {money(extracted.get('total_amount') or 0)} via {extraction_method}"
         ),
     )
 
@@ -658,7 +664,7 @@ def process_invoice_stream(
         checks.append({"rule": "Currency", "status": "FAIL", "detail": f"{currency} vs PO {matched_po.get('currency', 'USD')}"})
     if total_val is not None and total_val <= 0:
         blockers.append("Total is zero or negative (credit notes are handled manually)")
-        checks.append({"rule": "Positive Amount", "status": "FAIL", "detail": f"Total ${total_val:,.2f}"})
+        checks.append({"rule": "Positive Amount", "status": "FAIL", "detail": f"Total {money(total_val)}"})
 
     if matched_vendor and _norm_name(extracted.get("vendor_name")) not in [
         _norm_name(x) for x in [matched_vendor["name"], *matched_vendor.get("aliases", [])]
@@ -675,7 +681,7 @@ def process_invoice_stream(
         ai_total, ai_number = extracted.get("total_amount"), extracted.get("invoice_number")
         unseen = []
         if ai_total is not None and not amount_in_text(ai_total, raw_text):
-            unseen.append(f"total ${ai_total:,.2f}")
+            unseen.append(f"total {money(ai_total)}")
         if ai_number and _norm(ai_number) not in _norm(raw_text):
             unseen.append(f"invoice number {ai_number}")
         if unseen:
@@ -787,6 +793,7 @@ def process_invoice_stream(
             p for p in state["runs"]
             if p.get("decision") != "REJECTED"
             and p.get("vendor_name") == matched_vendor["name"]
+            and extracted.get("total_amount") is not None
             and p.get("total_amount") == extracted.get("total_amount")
             and (
                 (number_key(inv_num) and number_key(p.get("invoice_number")) == number_key(inv_num))
@@ -815,14 +822,14 @@ def process_invoice_stream(
             checks.append({
                 "rule": "Line-Item Math Reconciliation",
                 "status": "PASS",
-                "detail": f"Items (${items_sum:,.2f}) + Tax (${tax_amt:,.2f}){charges} = ${inv_total:,.2f}",
+                "detail": f"Items ({money(items_sum)}) + Tax ({money(tax_amt)}){charges} = {money(inv_total)}",
             })
         else:
-            blockers.append(f"Line-item math mismatch: items + tax{' and charges' if adjust else ''} = ${expected_total:,.2f}, but stated total = ${inv_total:,.2f} (diff ${math_diff:,.2f})")
+            blockers.append(f"Line-item math mismatch: items + tax{' and charges' if adjust else ''} = {money(expected_total)}, but stated total = {money(inv_total)} (diff {money(math_diff)})")
             checks.append({
                 "rule": "Line-Item Math Reconciliation",
                 "status": "FAIL",
-                "detail": f"Expected ${expected_total:,.2f} vs Stated ${inv_total:,.2f} (Discrepancy ${math_diff:,.2f})",
+                "detail": f"Expected {money(expected_total)} vs Stated {money(inv_total)} (Discrepancy {money(math_diff)})",
             })
     elif inv_total is not None and subtotal_val is not None:
         gap = round(inv_total - (subtotal_val + tax_amt + adjust), 2)
@@ -830,10 +837,10 @@ def process_invoice_stream(
             checks.append({
                 "rule": "Subtotal & Tax Reconciliation",
                 "status": "PASS",
-                "detail": f"Subtotal (${subtotal_val:,.2f}) + Tax (${tax_amt:,.2f}){charges} = ${inv_total:,.2f}",
+                "detail": f"Subtotal ({money(subtotal_val)}) + Tax ({money(tax_amt)}){charges} = {money(inv_total)}",
             })
         else:
-            blockers.append(f"Total does not add up: subtotal + tax and charges = ${subtotal_val + tax_amt + adjust:,.2f}, but stated total = ${inv_total:,.2f}")
+            blockers.append(f"Total does not add up: subtotal + tax and charges = {money(subtotal_val + tax_amt + adjust)}, but stated total = {money(inv_total)}")
             checks.append({"rule": "Subtotal & Tax Reconciliation", "status": "FAIL", "detail": f"Discrepancy ${gap:,.2f}"})
     elif inv_total is not None:
         warnings.append("The total could not be checked against line items or a subtotal")
@@ -865,6 +872,8 @@ def process_invoice_stream(
             "status": "SKIPPED",
             "detail": f"Skipped — duplicate of {dup_run['run_id']} (PO balance already updated)",
         })
+    elif inv_total is not None and inv_total <= 0:
+        checks.append({"rule": "PO Balance & Tolerance", "status": "SKIPPED", "detail": "Skipped: nothing is being billed"})
     elif matched_po and not po_vendor_mismatch and inv_total is not None and remaining_po_balance is not None:
         variance = round(inv_total - remaining_po_balance, 2)
         variance_pct = round((variance / remaining_po_balance) * 100, 2) if remaining_po_balance > 0 else 100.0
@@ -872,7 +881,7 @@ def process_invoice_stream(
             checks.append({
                 "rule": "PO Balance & Tolerance",
                 "status": "PASS",
-                "detail": f"Invoice ${inv_total:,.2f} within remaining PO balance ${remaining_po_balance:,.2f}",
+                "detail": f"Invoice {money(inv_total)} within remaining PO balance ${remaining_po_balance:,.2f}",
             })
         elif variance_pct <= policy["po_tolerance_pct"] and variance <= policy["po_tolerance_abs"]:
             warnings.append(f"Minor PO overage of ${variance:,.2f} ({variance_pct}%) within {policy['po_tolerance_pct']:g}% / ${policy['po_tolerance_abs']:,.2f} tolerance policy")
@@ -950,7 +959,7 @@ def process_invoice_stream(
     uncertain = not dup_run and bool(blockers) and (doc_type == "scanned_pdf" or bool(not_a_bill))
     if unreadable:
         decision = "NEEDS_REVIEW"
-        action = "Key in or check this invoice by hand. No email has been drafted to the vendor."
+        action = "Open the invoice and handle it outside this tool, or reject it and ask for a readable copy. No email has been drafted."
         reasoning = "Routed for review: we could not read an amount or line items from this document's layout."
         vendor_email_draft = None
     elif uncertain:
@@ -967,7 +976,7 @@ def process_invoice_stream(
             vendor_email_draft = (
                 f"Subject: Duplicate Invoice Notice — {inv_num} ({filename})\n\n"
                 f"Hi {matched_vendor['name'] if matched_vendor else 'Billing Team'},\n\n"
-                f"We received {filename} for Invoice {inv_num} ({f'${inv_total:,.2f}' if inv_total else ''}). "
+                f"We received {filename} for Invoice {inv_num} ({f'{money(inv_total)}' if inv_total else ''}). "
                 f"Our records show we have already received this invoice.\n\n"
                 f"No action is needed if this was a reminder copy; if this represents a separate charge, please issue a new invoice number.\n\n"
                 f"Best regards,\nAccounts Payable"
@@ -984,7 +993,10 @@ def process_invoice_stream(
             )
     elif needs_signoff or doc_type == "scanned_pdf" or po_match_type == "implied" or any(c["status"] == "WARN" for c in checks):
         decision = "NEEDS_REVIEW"
-        action = "Route to AP Analyst queue for 1-click confirmation."
+        action = (
+            "Route to AP Analyst queue; a written reason is required to approve."
+            if any(c["status"] == "WARN" for c in checks) else "Route to AP Analyst queue for 1-click confirmation."
+        )
         reasoning = "Routed for review: " + "; ".join(warnings) + "."
         vendor_email_draft = None
     else:
@@ -1018,7 +1030,7 @@ def process_invoice_stream(
     )
 
     po_math = None
-    if matched_po and not po_vendor_mismatch and not dup_run and inv_total is not None:
+    if matched_po and not po_vendor_mismatch and not dup_run and inv_total is not None and inv_total > 0:
         po_math = {
             "po_total": matched_po["total_amount"],
             "previously_invoiced": round(matched_po["total_amount"] - remaining_po_balance, 2),
