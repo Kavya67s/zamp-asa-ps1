@@ -285,6 +285,7 @@ export default function App() {
   const [error, setError] = useState('');
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [reviewNote, setReviewNote] = useState('');
+  const [verifiedTotal, setVerifiedTotal] = useState('');
 
   const fileInputRef = useRef(null);
 
@@ -465,15 +466,17 @@ export default function App() {
 
   const handleResolve = async (runId, action) => {
     const note = reviewNote.trim();
+    const vt = verifiedTotal.trim() ? Number(verifiedTotal) : null;
     const res = await fetch(`/api/runs/${runId}/resolve`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, note }),
+      body: JSON.stringify({ action, note, ...(vt ? { verified_total: vt } : {}) }),
     });
     if (res.ok) {
       const data = await res.json();
       setError('');
       setReviewNote('');
+      setVerifiedTotal('');
       setCurrentRun(data.run);
       setLiveStages(data.run.stages || []);
       await fetchAll();
@@ -678,6 +681,9 @@ export default function App() {
                   className="w-16 px-2 py-1 bg-white border border-slate-300 rounded font-mono"
                 />
               </label>
+              <span className="text-[11px] text-slate-500">
+                Auto-Approval Cap: <strong>{formatCurrency(procurement.policy?.auto_approve_max_amount ?? 25000)}</strong>
+              </span>
               <button
                 onClick={handleSavePolicy}
                 className="px-3 py-1 rounded-md bg-indigo-600 text-white font-semibold hover:bg-indigo-700 cursor-pointer"
@@ -739,7 +745,7 @@ export default function App() {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="application/pdf"
+                  accept=".pdf,application/pdf"
                   className="hidden"
                   onChange={(e) => {
                     handleFileUpload(e.target.files?.[0]);
@@ -799,7 +805,7 @@ export default function App() {
                           <button
                             onClick={() => runSample(s.filename)}
                             disabled={isRunning || needsOriginal}
-                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition disabled:opacity-50 cursor-pointer"
+                            className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                           >
                             <Play className="w-3 h-3" />
                             {needsOriginal ? 'Run the Happy Path first' : 'Run Live'}
@@ -903,23 +909,39 @@ export default function App() {
 
                           {/* Review needs its own row; otherwise the two links stay together top right. */}
                           <div className={`flex flex-wrap items-center gap-2 ${currentRun.decision === 'NEEDS_REVIEW' ? 'basis-full pl-9' : 'basis-full pl-9 sm:basis-auto sm:pl-0 sm:shrink-0'}`}>
-                            {currentRun.decision === 'NEEDS_REVIEW' && (
+                            {currentRun.decision === 'NEEDS_REVIEW' && (() => {
+                            const hasBlockers = Boolean(currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length);
+                            const canKeyTotal = !hasBlockers && currentRun.total_amount == null;
+                            const hasPayableTotal = currentRun.total_amount != null || (canKeyTotal && Number(verifiedTotal) > 0);
+                            return (
                             <div className="flex flex-wrap items-center gap-2">
+                              {canKeyTotal && (
+                                <input
+                                  type="number"
+                                  min="0.01"
+                                  step="0.01"
+                                  value={verifiedTotal}
+                                  onChange={(e) => setVerifiedTotal(e.target.value)}
+                                  aria-label="Verified total amount"
+                                  placeholder="Key in total ($)"
+                                  className="px-2.5 py-1.5 w-32 text-xs font-mono bg-white border border-slate-300 rounded-lg"
+                                />
+                              )}
                               <input
                                 value={reviewNote}
                                 onChange={(e) => setReviewNote(e.target.value)}
                                 aria-label="Review note"
-                                placeholder={!currentRun.total_amount || currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length
+                                placeholder={hasBlockers
                                   ? 'Reason for rejecting (optional)'
                                   : currentRun.note_required ? 'Why is this safe to pay? (required)' : 'Note for the audit trail (optional)'}
                                 className="px-2.5 py-1.5 w-60 text-xs bg-white border border-slate-300 rounded-lg"
                               />
-                              {currentRun.total_amount && !currentRun.stages?.find((s) => s.stage === 4)?.details?.blockers?.length && (
+                              {!hasBlockers && (
                               <button
                                 onClick={() => handleResolve(currentRun.run_id, 'APPROVE')}
-                                disabled={currentRun.note_required && !reviewNote.trim()}
-                                title={currentRun.note_required && !reviewNote.trim() ? 'Add a reason first' : undefined}
-                                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm cursor-pointer"
+                                disabled={!hasPayableTotal || (currentRun.note_required && !reviewNote.trim())}
+                                title={!hasPayableTotal ? 'Key in the verified total first' : (currentRun.note_required && !reviewNote.trim() ? 'Add a reason first' : undefined)}
+                                className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 Approve &amp; Pay
                               </button>
@@ -931,7 +953,8 @@ export default function App() {
                                 Reject
                               </button>
                             </div>
-                          )}
+                            );
+                          })()}
                             {!currentRun.run_id.startsWith('RUN-SEED') && (
                             <a
                               href={`/api/runs/${currentRun.run_id}/pdf`}

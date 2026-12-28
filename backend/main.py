@@ -117,6 +117,7 @@ class ProcessUploadRequest(BaseModel):
 class ResolveRequest(BaseModel):
     action: str  # "APPROVE" | "REJECT"
     note: str = ""
+    verified_total: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class PolicyUpdateRequest(BaseModel):
@@ -248,11 +249,14 @@ def resolve_run(run_id: str, req: ResolveRequest):
 
         if action == "APPROVE":
             failed = [s for s in target.get("stages", []) if s["stage"] == 4 and s["details"].get("blockers")]
-            if failed or not target.get("total_amount"):
+            amt = round(req.verified_total, 2) if req.verified_total is not None else target.get("total_amount")
+            if failed or not amt or amt <= 0:
                 raise HTTPException(status_code=409, detail="This invoice failed safety checks, so it cannot be paid from here. Reject it or upload a corrected copy.")
             if target.get("note_required") and not (req.note or "").strip():
                 raise HTTPException(status_code=422, detail="Write why this is safe to pay. It goes into the audit trail.")
-            amt = target.get("total_amount") or 0.0
+            if req.verified_total is not None and target.get("total_amount") is None:
+                target["total_amount"] = amt
+                target.setdefault("extracted", {})["total_amount"] = amt
             po = next((p for p in state["purchase_orders"] if p["po_number"] == target.get("po_number")), None)
             if not po:
                 raise HTTPException(status_code=409, detail="No purchase order to pay against")
